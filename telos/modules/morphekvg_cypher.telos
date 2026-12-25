@@ -1,0 +1,118 @@
+(module "morphekvg_cypher"
+  (ir_version 10)
+  (import "morphekvg_query" (as "q"))
+
+  (fn "fn:is_ws" (name "morphekvg_cypher_is_ws") (export_c true) (vis public)
+    (params (c u32))
+    (ret bool)
+    (effects pure)
+    (body
+      ;; ' '=32, '\t'=9, '\n'=10, '\r'=13
+      (ret (or (eq (var c) (u32 32))
+           (or (eq (var c) (u32 9))
+           (or (eq (var c) (u32 10))
+               (eq (var c) (u32 13))))))))
+
+  (fn "fn:is_ident_char" (name "morphekvg_cypher_is_ident_char") (export_c true) (vis public)
+    (params (c u32))
+    (ret bool)
+    (effects pure)
+    (body
+      ;; '0'-'9'=48..57, 'A'-'Z'=65..90, '_'=95, 'a'-'z'=97..122
+      (ret (or (and (gte (var c) (u32 48)) (lte (var c) (u32 57)))
+           (or (and (gte (var c) (u32 65)) (lte (var c) (u32 90)))
+           (or (eq (var c) (u32 95))
+               (and (gte (var c) (u32 97)) (lte (var c) (u32 122)))))))))
+
+  (fn "fn:skip_ws" (name "morphekvg_cypher_skip_ws") (export_c true) (vis public)
+    (params (src (slice u8)) (pos i64))
+    (ret i64)
+    (effects read_mem)
+    (ensures (and (gte (var result) (i64 0)) (lte (var result) (slice_len (var src)))))
+    (body
+      (let n i64 (slice_len (var src)))
+      (let p i64 (var pos))
+      (if (lt (var p) (i64 0)) (then (set p (i64 0))) (else))
+      (if (gt (var p) (var n)) (then (set p (var n))) (else))
+      (let res i64 (var p))
+      (while (lt (var p) (var n))
+        (invariant
+          (gte (var p) (i64 0))
+          (lte (var p) (var n))
+          (gte (var res) (i64 0))
+          (lte (var res) (var n)))
+        (decreases (sub (var n) (var p)))
+        (body
+          (if (call "fn:is_ws" (cast u32 (slice_index (var src) (var p))))
+            (then
+              (set p (add (var p) (i64 1)))
+              (set res (var p)))
+            (else
+              (set res (var p))
+              (set p (var n))))))
+      (ret (var res))))
+
+  (fn "fn:find_byte" (name "morphekvg_cypher_find_byte") (export_c true) (vis public)
+    (params (src (slice u8)) (start i64) (target u8))
+    (ret i64)
+    (effects read_mem)
+    (body
+      (let n i64 (slice_len (var src)))
+      (let p i64 (var start))
+      (if (lt (var p) (i64 0)) (then (set p (i64 0))) (else))
+      (if (gte (var p) (var n)) (then (ret (i64 -1))) (else))
+      (let found i64 (i64 -1))
+      (while (lt (var p) (var n))
+        (invariant
+          (gte (var p) (i64 0))
+          (lte (var p) (var n)))
+        (decreases (sub (var n) (var p)))
+        (body
+          (if (eq (slice_index (var src) (var p)) (var target))
+            (then
+              (set found (var p))
+              (set p (var n)))
+            (else
+              (set p (add (var p) (i64 1)))))))
+      (ret (var found))))
+
+  ;; Parse Cypher comparison operator slice to Query::Op code:
+  ;;   "=" -> 0, "!=" / "<>" -> 1, ">" -> 2, ">=" -> 3, "<" -> 4, "<=" -> 5, unknown -> 99
+  (fn "fn:parse_cmp_op" (name "morphekvg_cypher_parse_cmp_op") (export_c true) (vis public)
+    (params (op (slice u8)))
+    (ret u32)
+    (effects read_mem)
+    (body
+      (let n i64 (slice_len (var op)))
+      (if (eq (var n) (i64 1))
+        (then
+          (let b0 u32 (cast u32 (slice_index (var op) (i64 0))))
+          ;; '='=61, '>'=62, '<'=60
+          (if (eq (var b0) (u32 61)) (then (ret (u32 0))) (else))
+          (if (eq (var b0) (u32 62)) (then (ret (u32 2))) (else))
+          (if (eq (var b0) (u32 60)) (then (ret (u32 4))) (else))
+          (ret (u32 99)))
+        (else))
+      (if (eq (var n) (i64 2))
+        (then
+          (let b0 u32 (cast u32 (slice_index (var op) (i64 0))))
+          (let b1 u32 (cast u32 (slice_index (var op) (i64 1))))
+          ;; '!'=33, '='=61, '<'=60, '>'=62
+          (if (and (eq (var b0) (u32 33)) (eq (var b1) (u32 61))) (then (ret (u32 1))) (else))
+          (if (and (eq (var b0) (u32 60)) (eq (var b1) (u32 62))) (then (ret (u32 1))) (else))
+          (if (and (eq (var b0) (u32 62)) (eq (var b1) (u32 61))) (then (ret (u32 3))) (else))
+          (if (and (eq (var b0) (u32 60)) (eq (var b1) (u32 61))) (then (ret (u32 5))) (else))
+          (ret (u32 99)))
+        (else))
+      (ret (u32 99))))
+
+  (test "test:is_ws_space"
+    (target "fn:is_ws")
+    (args (u32 32))
+    (expect (bool true)))
+
+  (test "test:is_ident_underscore"
+    (target "fn:is_ident_char")
+    (args (u32 95))
+    (expect (bool true)))
+)

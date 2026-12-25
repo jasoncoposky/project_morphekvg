@@ -46,6 +46,22 @@
     {
       "name": "morphekvg_engine",
       "path": "modules/morphekvg_engine.telos"
+    },
+    {
+      "name": "morphekvg_query",
+      "path": "modules/morphekvg_query.telos"
+    },
+    {
+      "name": "morphekvg_cypher",
+      "path": "modules/morphekvg_cypher.telos"
+    },
+    {
+      "name": "morphekvg_pushdown",
+      "path": "modules/morphekvg_pushdown.telos"
+    },
+    {
+      "name": "morphekvg_federation_resolver",
+      "path": "modules/morphekvg_federation_resolver.telos"
     }
   ],
   "schema_version": 1,

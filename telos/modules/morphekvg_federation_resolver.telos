@@ -1,0 +1,112 @@
+(module "morphekvg_federation_resolver"
+  (ir_version 10)
+  (import "morphekvg_federation" (as "fed"))
+  (import "morphekvg_key" (as "key"))
+
+  ;; Resolve physical owner (remote cluster ID if cluster != 0 && cluster != local_cluster,
+  ;; otherwise ring_owner if ring is active, else local_node_id).
+  (fn "fn:resolve_owner" (name "morphekvg_fed_resolve_owner") (export_c true) (vis public)
+    (params (vertex_id u64) (local_cluster_id u32) (ring_owner u32) (local_node_id u32) (has_ring bool))
+    (ret u32)
+    (effects pure)
+    (body
+      (let cid u32 (call "fed::fn:fed_get_cluster" (var vertex_id)))
+      (if (and (neq (var cid) (u32 0)) (neq (var cid) (var local_cluster_id)))
+        (then (ret (var cid)))
+        (else))
+      (if (var has_ring)
+        (then (ret (var ring_owner)))
+        (else (ret (var local_node_id))))))
+
+  (fn "fn:is_local_vertex" (name "morphekvg_fed_is_local_vertex") (export_c true) (vis public)
+    (params (vertex_id u64) (local_cluster_id u32) (ring_owner u32) (local_node_id u32) (has_ring bool))
+    (ret bool)
+    (effects pure)
+    (body
+      (let cid u32 (call "fed::fn:fed_get_cluster" (var vertex_id)))
+      (if (and (neq (var cid) (u32 0)) (neq (var cid) (var local_cluster_id)))
+        (then (ret (bool false)))
+        (else))
+      (if (var has_ring)
+        (then (ret (eq (var ring_owner) (var local_node_id))))
+        (else (ret (bool true))))))
+
+  ;; Replication loop-prevention invariant: only originating cluster broadcasts to remotes.
+  (fn "fn:should_broadcast" (name "morphekvg_fed_should_broadcast") (export_c true) (vis public)
+    (params (origin_cluster_id u32) (local_cluster_id u32))
+    (ret bool)
+    (effects pure)
+    (ensures (eq (var result) (eq (var origin_cluster_id) (var local_cluster_id))))
+    (body
+      (ret (eq (var origin_cluster_id) (var local_cluster_id)))))
+
+  ;; Circuit breaker state machine: 0=CLOSED, 1=OPEN, 2=HALF_OPEN
+  (fn "fn:breaker_on_failure" (name "morphekvg_fed_breaker_on_failure") (export_c true) (vis public)
+    (params (consecutive_failures u32) (threshold u32))
+    (ret u32)
+    (effects pure)
+    (ensures (lte (var result) (u32 1)))
+    (body
+      (if (and (gt (var threshold) (u32 0)) (gte (var consecutive_failures) (var threshold)))
+        (then (ret (u32 1)))
+        (else (ret (u32 0))))))
+
+  (fn "fn:breaker_allow_request" (name "morphekvg_fed_breaker_allow_request") (export_c true) (vis public)
+    (params (state u32) (elapsed_ms i64) (reset_timeout_ms i64))
+    (ret bool)
+    (effects pure)
+    (body
+      (if (eq (var state) (u32 0)) (then (ret (bool true))) (else))
+      (if (eq (var state) (u32 2)) (then (ret (bool true))) (else))
+      (ret (gte (var elapsed_ms) (var reset_timeout_ms)))))
+
+  ;; Verify exact 16-char hexadecimal UUID string before hex decode.
+  (fn "fn:is_hex_digit" (name "morphekvg_fed_is_hex_digit") (vis private)
+    (params (ch u8))
+    (ret bool)
+    (effects pure)
+    (body
+      (let c u32 (cast u32 (var ch)))
+      (ret (or (and (gte (var c) (u32 48)) (lte (var c) (u32 57)))
+           (or (and (gte (var c) (u32 97)) (lte (var c) (u32 102)))
+               (and (gte (var c) (u32 65)) (lte (var c) (u32 70))))))))
+
+  (fn "fn:is_hex16_uuid" (name "morphekvg_fed_is_hex16_uuid") (export_c true) (vis public)
+    (params (s (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (body
+      (if (neq (slice_len (var s)) (i64 16))
+        (then (ret (bool false)))
+        (else))
+      (let ok bool (bool true))
+      (let i i64 (i64 0))
+      (while (lt (var i) (i64 16))
+        (invariant
+          (gte (var i) (i64 0))
+          (lte (var i) (i64 16)))
+        (decreases (sub (i64 16) (var i)))
+        (body
+          (if (not (call "fn:is_hex_digit" (slice_index (var s) (var i))))
+            (then
+              (set ok (bool false))
+              (set i (i64 16)))
+            (else
+              (set i (add (var i) (i64 1)))))))
+      (ret (var ok))))
+
+  (test "test:breaker_trips_at_threshold"
+    (target "fn:breaker_on_failure")
+    (args (u32 3) (u32 3))
+    (expect (u32 1)))
+
+  (test "test:breaker_blocks_when_open"
+    (target "fn:breaker_allow_request")
+    (args (u32 1) (i64 1000) (i64 5000))
+    (expect (bool false)))
+
+  (test "test:broadcast_loop_guard"
+    (target "fn:should_broadcast")
+    (args (u32 2) (u32 1))
+    (expect (bool false)))
+)

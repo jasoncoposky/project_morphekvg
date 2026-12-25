@@ -1,0 +1,113 @@
+(module "morphekvg_pushdown"
+  (ir_version 10)
+  (import "morphekvg_query" (as "q"))
+  (import "morphekvg_prop_index" (as "pidx"))
+
+  ;; Lossless partial accumulator for parallel & federated shard pushdown aggregations.
+  ;; AggKind: 0=Count, 1=Sum, 2=Avg, 3=Min, 4=Max
+  (struct "MorphekvgAggAcc" (vis public)
+    (field count u64)
+    (field sum f64)
+    (field min_val f64)
+    (field max_val f64)
+    (field has_value bool))
+
+  (fn "fn:is_valid_agg_kind" (name "morphekvg_pushdown_is_valid_agg_kind") (export_c true) (vis public)
+    (params (kind u32))
+    (ret bool)
+    (effects pure)
+    (ensures (eq (var result) (lte (var kind) (u32 4))))
+    (body
+      (ret (lte (var kind) (u32 4)))))
+
+  (fn "fn:agg_init" (name "morphekvg_pushdown_agg_init") (export_c true) (vis public)
+    (params)
+    (ret (struct "MorphekvgAggAcc"))
+    (effects pure)
+    (body
+      (ret (struct_init "MorphekvgAggAcc"
+        (u64 0) (f64 0.0) (f64 0.0) (f64 0.0) (bool false)))))
+
+  (fn "fn:agg_add" (name "morphekvg_pushdown_agg_add") (export_c true) (vis public)
+    (params (acc (struct "MorphekvgAggAcc")) (v f64))
+    (ret (struct "MorphekvgAggAcc"))
+    (effects pure)
+    (body
+      (let next_cnt u64 (add (field (var acc) count) (u64 1)))
+      (let next_sum f64 (add (field (var acc) sum) (var v)))
+      (let mn f64 (var v))
+      (let mx f64 (var v))
+      (if (field (var acc) has_value)
+        (then
+          (set mn (field (var acc) min_val))
+          (set mx (field (var acc) max_val))
+          (if (lt (var v) (var mn)) (then (set mn (var v))) (else))
+          (if (gt (var v) (var mx)) (then (set mx (var v))) (else)))
+        (else))
+      (ret (struct_init "MorphekvgAggAcc"
+        (var next_cnt) (var next_sum) (var mn) (var mx) (bool true)))))
+
+  (fn "fn:agg_merge" (name "morphekvg_pushdown_agg_merge") (export_c true) (vis public)
+    (params (a (struct "MorphekvgAggAcc")) (b (struct "MorphekvgAggAcc")))
+    (ret (struct "MorphekvgAggAcc"))
+    (effects pure)
+    (body
+      (if (and (eq (field (var b) count) (u64 0)) (not (field (var b) has_value)))
+        (then (ret (var a)))
+        (else))
+      (if (and (eq (field (var a) count) (u64 0)) (not (field (var a) has_value)))
+        (then (ret (var b)))
+        (else))
+      (let cnt u64 (add (field (var a) count) (field (var b) count)))
+      (let sm f64 (add (field (var a) sum) (field (var b) sum)))
+      (let mn f64 (field (var a) min_val))
+      (let mx f64 (field (var a) max_val))
+      (let hv bool (field (var a) has_value))
+      (if (field (var b) has_value)
+        (then
+          (if (not (var hv))
+            (then
+              (set mn (field (var b) min_val))
+              (set mx (field (var b) max_val))
+              (set hv (bool true)))
+            (else
+              (if (lt (field (var b) min_val) (var mn)) (then (set mn (field (var b) min_val))) (else))
+              (if (gt (field (var b) max_val) (var mx)) (then (set mx (field (var b) max_val))) (else)))))
+        (else))
+      (ret (struct_init "MorphekvgAggAcc"
+        (var cnt) (var sm) (var mn) (var mx) (var hv)))))
+
+  ;; Finalize accumulator (division-by-zero proved impossible for Avg)
+  (fn "fn:agg_finalize" (name "morphekvg_pushdown_agg_finalize") (export_c true) (vis public)
+    (params (acc (struct "MorphekvgAggAcc")) (kind u32))
+    (ret f64)
+    (effects pure)
+    (body
+      (if (eq (var kind) (u32 0)) (then (ret (cast f64 (field (var acc) count)))) (else))
+      (if (eq (var kind) (u32 1)) (then (ret (field (var acc) sum))) (else))
+      (if (eq (var kind) (u32 2))
+        (then
+          (if (gt (field (var acc) count) (u64 0))
+            (then (ret (div (field (var acc) sum) (cast f64 (field (var acc) count)))))
+            (else (ret (f64 0.0)))))
+        (else))
+      (if (eq (var kind) (u32 3))
+        (then
+          (if (field (var acc) has_value) (then (ret (field (var acc) min_val))) (else (ret (f64 0.0)))))
+        (else))
+      (if (eq (var kind) (u32 4))
+        (then
+          (if (field (var acc) has_value) (then (ret (field (var acc) max_val))) (else (ret (f64 0.0)))))
+        (else))
+      (ret (f64 0.0))))
+
+  (test "test:valid_agg_avg"
+    (target "fn:is_valid_agg_kind")
+    (args (u32 2))
+    (expect (bool true)))
+
+  (test "test:invalid_agg_kind"
+    (target "fn:is_valid_agg_kind")
+    (args (u32 9))
+    (expect (bool false)))
+)
