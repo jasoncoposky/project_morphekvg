@@ -1,5 +1,7 @@
 # Project MorpheKVG
 
+![MorpheKVG Logo](assets/morphekvg_logo.jpg)
+
 **Z3-verified Telos 1.0.0 GA distributed graph database engine**, built on top of [`project_morphekv`](https://github.com/jasoncoposky/project_morphekv) and [`project_morphe`](https://github.com/jasoncoposky/project_morphe).
 
 ## Architecture & Completed Port Waves
