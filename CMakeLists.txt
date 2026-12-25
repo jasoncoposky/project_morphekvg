@@ -142,6 +142,14 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKVG_BUILD_TESTS)
         target_compile_options(bench_morphekvg_wave4_parity PRIVATE -O3 -march=native -Wall -Wextra)
     endif()
 
+    add_executable(bench_morphe_stack_telos
+        benchmarks/bench_stack_composite.cpp
+    )
+    target_link_libraries(bench_morphe_stack_telos PRIVATE morphekvg::engine)
+    if(NOT MSVC)
+        target_compile_options(bench_morphe_stack_telos PRIVATE -O3 -march=native -Wall -Wextra)
+    endif()
+
     set(_legacy_l3kvg_dir "${CMAKE_CURRENT_SOURCE_DIR}/../l3kvg")
     if(EXISTS "${_legacy_l3kvg_dir}/include/L3KVG/KeyBuilder.hpp")
         add_executable(bench_morphekvg_wave1_parity

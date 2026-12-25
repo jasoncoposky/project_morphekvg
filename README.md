@@ -37,6 +37,14 @@ All **4 waves** (14 Z3-verified Telos modules, ~1,978 LOC of formal Telos IR + C
 | `SIMDFilter` materialize (1,000 edges, AVX2) | 1,054.26 ns | **993.66 ns** | **1.06x** |
 | iRODS `OBJ_STAT` branching join (10k joins) | 7.80 µs/join | **2.98 µs/join** (**2.42 µs** flat) | **2.62x** (**3.22x** flat) |
 
+### Full Stack Composite Speedup (`bench_morphe_stack_telos` vs Legacy C++ `lite3-cpp + L3KV + l3kvg`)
+
+Measured across 3 interleaved Release (`-O3 -march=native`) trials with bit-for-bit identical workload checksums (`1703489213`) and Merkle roots (`3752428316`):
+
+- **End-to-End Composite Workload Speedup**: **1.33x faster** (`218.50 ms` Legacy C++ → **`164.55 ms`** Pure-Telos)
+- **3-Layer Equal-Weighted Geometric Mean**: **1.33x** (`Morphe 0.66x` · `MorpheKV 1.66x` · `MorpheKVG 2.16x`)
+- **All 39 Parity Benchmarks Geometric Mean**: **1.46x** (with **4,723 / 4,723 Z3 VCs** formally proved)
+
 ## Building & Testing
 
 ```bash
