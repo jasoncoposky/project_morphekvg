@@ -1,0 +1,102 @@
+(module "morphekvg_federation"
+  (ir_version 10)
+
+  ;; FederationID bit-packing (exact parity with l3kvg::FederationID):
+  ;;   bits [63..48]: 16-bit cluster_id
+  ;;   bits [47..0]:  48-bit local_hash (mask 0x0000FFFFFFFFFFFF = 281474976710655)
+
+  (fn "fn:fed_pack" (name "morphekvg_fed_pack") (export_c true) (vis public)
+    (params (cluster_id u32) (local_hash u64))
+    (ret u64)
+    (effects pure)
+    (body
+      (let cid u64 (cast u64 (& (var cluster_id) (u32 65535))))
+      (let lo u64 (& (var local_hash) (u64 281474976710655)))
+      (ret (| (<< (var cid) (u64 48)) (var lo)))))
+
+  (fn "fn:fed_get_cluster" (name "morphekvg_fed_get_cluster") (export_c true) (vis public)
+    (params (id u64))
+    (ret u32)
+    (effects pure)
+    (ensures (lte (var result) (u32 65535)))
+    (body
+      (ret (cast u32 (& (>> (var id) (u64 48)) (u64 65535))))))
+
+  (fn "fn:fed_get_local_hash" (name "morphekvg_fed_get_local_hash") (export_c true) (vis public)
+    (params (id u64))
+    (ret u64)
+    (effects pure)
+    (ensures (lte (var result) (u64 281474976710655)))
+    (body
+      (ret (& (var id) (u64 281474976710655)))))
+
+  ;; SplitMix64 shard router (exact parity with l3kvg::AdjacencyStore::shard_index, 64 shards).
+  (fn "fn:shard_index" (name "morphekvg_shard_index") (export_c true) (vis public)
+    (params (id u64))
+    (ret u64)
+    (effects pure)
+    (ensures (lt (var result) (u64 64)))
+    (body
+      (let x u64 (var id))
+      (set x (^ (var x) (>> (var x) (u64 30))))
+      (set x (mul (var x) (u64 13787848793156543929)))
+      (set x (^ (var x) (>> (var x) (u64 27))))
+      (set x (mul (var x) (u64 10723151780598845931)))
+      (set x (^ (var x) (>> (var x) (u64 31))))
+      (ret (& (var x) (u64 63)))))
+
+  ;; Packed 32-bit AdjacencyPage IDs:
+  ;;   bits [31..24]: shard_idx (0..63)
+  ;;   bit  [23]:     kSmallInFlag (8388608)
+  ;;   bits [22..0]:  local_idx (mask 0x007FFFFF = 8388607)
+  (fn "fn:page_encode_id" (name "morphekvg_page_encode_id") (export_c true) (vis public)
+    (params (shard_idx u32) (local_idx u32))
+    (ret u32)
+    (effects pure)
+    (body
+      (let sh u32 (<< (& (var shard_idx) (u32 255)) (u32 24)))
+      (let lo u32 (& (var local_idx) (u32 8388607)))
+      (ret (| (var sh) (var lo)))))
+
+  (fn "fn:page_encode_small_in_id" (name "morphekvg_page_encode_small_in_id") (export_c true) (vis public)
+    (params (shard_idx u32) (local_idx u32))
+    (ret u32)
+    (effects pure)
+    (body
+      (let sh u32 (<< (& (var shard_idx) (u32 255)) (u32 24)))
+      (let lo u32 (& (var local_idx) (u32 8388607)))
+      (ret (| (| (var sh) (u32 8388608)) (var lo)))))
+
+  (fn "fn:page_decode_shard" (name "morphekvg_page_decode_shard") (export_c true) (vis public)
+    (params (page_id u32))
+    (ret u32)
+    (effects pure)
+    (ensures (lte (var result) (u32 255)))
+    (body
+      (ret (& (>> (var page_id) (u32 24)) (u32 255)))))
+
+  (fn "fn:page_decode_local" (name "morphekvg_page_decode_local") (export_c true) (vis public)
+    (params (page_id u32))
+    (ret u32)
+    (effects pure)
+    (ensures (lte (var result) (u32 8388607)))
+    (body
+      (ret (& (var page_id) (u32 8388607)))))
+
+  (fn "fn:page_is_small_in" (name "morphekvg_page_is_small_in") (export_c true) (vis public)
+    (params (block_id u32))
+    (ret bool)
+    (effects pure)
+    (body
+      (ret (neq (& (var block_id) (u32 8388608)) (u32 0)))))
+
+  (test "test:fed_pack_roundtrip_cluster"
+    (target "fn:fed_get_cluster")
+    (args (u64 1182194902184755201))
+    (expect (u32 4200)))
+
+  (test "test:page_small_in_flag"
+    (target "fn:page_is_small_in")
+    (args (u32 42781901))
+    (expect (bool true)))
+)

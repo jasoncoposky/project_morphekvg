@@ -1,0 +1,110 @@
+cmake_minimum_required(VERSION 3.20)
+project(project_morphekvg VERSION 1.0.0 LANGUAGES C CXX)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(MORPHEKVG_BUILD_TESTS "Build MorpheKVG unit, parity, and benchmark targets" ON)
+
+find_package(Threads REQUIRED)
+find_package(PkgConfig REQUIRED)
+include(FetchContent)
+
+# 1. Project MorpheKV (transitively includes project_morphe, xxHash, libzstd, libzmq)
+set(_default_morphekv_dir "${CMAKE_CURRENT_SOURCE_DIR}/../project_morphekv")
+set(MORPHEKV_DIR "${_default_morphekv_dir}" CACHE PATH "Path to project_morphekv repository")
+if(NOT TARGET morphekv_engine)
+    if(EXISTS "${MORPHEKV_DIR}/CMakeLists.txt")
+        set(MORPHEKV_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${MORPHEKV_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/project_morphekv")
+    else()
+        message(FATAL_ERROR "project_morphekv not found at '${MORPHEKV_DIR}'. Set -DMORPHEKV_DIR=<path>.")
+    endif()
+endif()
+
+# 2. Telos 1.0.0 Verified Graph Core Workspace (morphekvg_telos)
+if(DEFINED ENV{TELOS_ROOT} AND NOT "$ENV{TELOS_ROOT}" STREQUAL "")
+    set(_default_telos_root "$ENV{TELOS_ROOT}")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../project_telos/cmake/TelosMacros.cmake")
+    set(_default_telos_root "${CMAKE_CURRENT_SOURCE_DIR}/../project_telos")
+else()
+    set(_default_telos_root "")
+endif()
+set(TELOS_ROOT "${_default_telos_root}" CACHE PATH "Optional path to project_telos repository")
+
+if(NOT "${TELOS_ROOT}" STREQUAL "" AND EXISTS "${TELOS_ROOT}/cmake/TelosMacros.cmake")
+    include("${TELOS_ROOT}/cmake/TelosMacros.cmake")
+    telos_add_library(morphekvg_telos
+        WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}/telos"
+        OPT O3
+        LTO
+    )
+else()
+    find_package(Telos REQUIRED HINTS "$ENV{HOME}/.local/lib/cmake/Telos" "/usr/local/lib/cmake/Telos")
+    telos_add_workspace_library(morphekvg_telos
+        WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}/telos"
+        OPT_LEVEL 3
+    )
+endif()
+
+# 3. MorpheKVG Graph Engine Library
+add_library(morphekvg_engine INTERFACE)
+add_library(morphekvg::engine ALIAS morphekvg_engine)
+
+target_include_directories(morphekvg_engine INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+target_link_libraries(morphekvg_engine INTERFACE
+    morphekvg_telos
+    morphekv::engine
+    morphe::morphe
+    Threads::Threads
+)
+
+# 4. Tests & Head-to-Head Parity Benchmarks against legacy C++ l3kvg
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKVG_BUILD_TESTS)
+    enable_testing()
+
+    if(NOT TARGET gtest_main)
+        set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            gtest
+            GIT_REPOSITORY https://github.com/google/googletest.git
+            GIT_TAG        v1.17.0
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(gtest)
+    endif()
+
+    add_executable(test_morphekvg_wave1
+        tests/test_wave1_graph_primitives.cpp
+    )
+    target_link_libraries(test_morphekvg_wave1 PRIVATE morphekvg::engine gtest_main)
+    if(NOT MSVC)
+        target_compile_options(test_morphekvg_wave1 PRIVATE -O3 -Wall -Wextra)
+    endif()
+    add_test(NAME test_morphekvg_wave1 COMMAND test_morphekvg_wave1)
+
+    set(_legacy_l3kvg_dir "${CMAKE_CURRENT_SOURCE_DIR}/../l3kvg")
+    if(EXISTS "${_legacy_l3kvg_dir}/include/L3KVG/KeyBuilder.hpp")
+        add_executable(bench_morphekvg_wave1_parity
+            benchmarks/bench_wave1_parity.cpp
+        )
+        target_include_directories(bench_morphekvg_wave1_parity BEFORE PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        )
+        target_include_directories(bench_morphekvg_wave1_parity PRIVATE
+            "${_legacy_l3kvg_dir}/include"
+        )
+        target_link_libraries(bench_morphekvg_wave1_parity PRIVATE morphekvg::engine)
+        if(NOT MSVC)
+            target_compile_options(bench_morphekvg_wave1_parity PRIVATE -O3 -march=native -Wall -Wextra)
+        endif()
+    endif()
+endif()

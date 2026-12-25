@@ -1,0 +1,175 @@
+(module "morphekvg_edge"
+  (ir_version 10)
+  (import "morphekvg_federation" (as "morphekvg_federation"))
+
+  ;; Exact 24-byte packed edge flags (parity with l3kvg::PackedEdge):
+  ;;   FLAG_ACTIVE         = 1 (1 << 0)
+  ;;   FLAG_HAS_PROPERTIES = 2 (1 << 1)
+  ;;   FLAG_DIRECTED       = 4 (1 << 2)
+  ;; Exact 32-byte EdgeMutationOp flags (parity with l3kvg::EdgeMutationOp):
+  ;;   OP_DELETE           = 32768 (1 << 15)
+
+  ;; Decoded 32-byte binary WAL edge mutation record:
+  ;;   [0..7]   src_id (u64 LE)
+  ;;   [8..15]  dst_id (u64 LE)
+  ;;   [16..23] hlc_timestamp (u64 LE)
+  ;;   [24..25] label_id (u16 LE)
+  ;;   [26..27] flags (u16 LE)
+  ;;   [28..31] weight_bits (u32 LE IEEE-754 float bits)
+  (struct "MorphekvgEdgeOp" (vis public)
+    (field src_id u64)
+    (field dst_id u64)
+    (field hlc_timestamp u64)
+    (field label_id u32)
+    (field flags u32)
+    (field weight_bits u32))
+
+  (fn "fn:safe_u16_le" (name "morphekvg_edge_safe_u16_le") (vis private)
+    (params (s (slice u8)) (ofs i64))
+    (ret u32)
+    (effects read_mem)
+    (body
+      (if (and (gte (var ofs) (i64 0)) (lte (var ofs) (sub (slice_len (var s)) (i64 2))))
+        (then (ret (cast u32 (slice_load_u16_le (var s) (var ofs)))))
+        (else (ret (u32 0))))))
+
+  (fn "fn:safe_u32_le" (name "morphekvg_edge_safe_u32_le") (vis private)
+    (params (s (slice u8)) (ofs i64))
+    (ret u32)
+    (effects read_mem)
+    (body
+      (if (and (gte (var ofs) (i64 0)) (lte (var ofs) (sub (slice_len (var s)) (i64 4))))
+        (then (ret (slice_load_u32_le (var s) (var ofs))))
+        (else (ret (u32 0))))))
+
+  (fn "fn:safe_u64_le" (name "morphekvg_edge_safe_u64_le") (vis private)
+    (params (s (slice u8)) (ofs i64))
+    (ret u64)
+    (effects read_mem)
+    (body
+      (if (and (gte (var ofs) (i64 0)) (lte (var ofs) (sub (slice_len (var s)) (i64 8))))
+        (then (ret (slice_load_u64_le (var s) (var ofs))))
+        (else (ret (u64 0))))))
+
+  (fn "fn:safe_store_u16_le" (name "morphekvg_edge_safe_store_u16_le") (vis private)
+    (params (dst (mut_slice u8)) (ofs i64) (v u32))
+    (ret void)
+    (effects write_mem)
+    (body
+      (if (and (gte (var ofs) (i64 0)) (lte (var ofs) (sub (slice_len (var dst)) (i64 2))))
+        (then (slice_store_u16_le dst (var ofs) (var v)))
+        (else))
+      (ret)))
+
+  (fn "fn:safe_store_u32_le" (name "morphekvg_edge_safe_store_u32_le") (vis private)
+    (params (dst (mut_slice u8)) (ofs i64) (v u32))
+    (ret void)
+    (effects write_mem)
+    (body
+      (if (and (gte (var ofs) (i64 0)) (lte (var ofs) (sub (slice_len (var dst)) (i64 4))))
+        (then (slice_store_u32_le dst (var ofs) (var v)))
+        (else))
+      (ret)))
+
+  (fn "fn:safe_store_u64_le" (name "morphekvg_edge_safe_store_u64_le") (vis private)
+    (params (dst (mut_slice u8)) (ofs i64) (v u64))
+    (ret void)
+    (effects write_mem)
+    (body
+      (if (and (gte (var ofs) (i64 0)) (lte (var ofs) (sub (slice_len (var dst)) (i64 8))))
+        (then (slice_store_u64_le dst (var ofs) (var v)))
+        (else))
+      (ret)))
+
+  (fn "fn:flag_is_active" (name "morphekvg_edge_is_active") (export_c true) (vis public)
+    (params (flags u32))
+    (ret bool)
+    (effects pure)
+    (body (ret (neq (& (var flags) (u32 1)) (u32 0)))))
+
+  (fn "fn:flag_has_properties" (name "morphekvg_edge_has_properties") (export_c true) (vis public)
+    (params (flags u32))
+    (ret bool)
+    (effects pure)
+    (body (ret (neq (& (var flags) (u32 2)) (u32 0)))))
+
+  (fn "fn:flag_is_directed" (name "morphekvg_edge_is_directed") (export_c true) (vis public)
+    (params (flags u32))
+    (ret bool)
+    (effects pure)
+    (body (ret (neq (& (var flags) (u32 4)) (u32 0)))))
+
+  (fn "fn:flag_is_delete" (name "morphekvg_edge_is_delete") (export_c true) (vis public)
+    (params (flags u32))
+    (ret bool)
+    (effects pure)
+    (body (ret (neq (& (var flags) (u32 32768)) (u32 0)))))
+
+  ;; Encode one 32-byte EdgeMutationOp record into dst[ofs..ofs+32).
+  (fn "fn:encode_op" (name "morphekvg_edge_encode_op") (export_c true) (vis public)
+    (params (op (ref (struct "MorphekvgEdgeOp"))) (dst (mut_slice u8)) (ofs i64))
+    (ret i64)
+    (effects read_mem write_mem)
+    (body
+      (let dlen i64 (slice_len (var dst)))
+      (if (or (lt (var ofs) (i64 0))
+          (or (lt (var dlen) (i64 32))
+              (gt (var ofs) (sub (var dlen) (i64 32)))))
+        (then (ret (i64 -1)))
+        (else))
+      (expr (call "fn:safe_store_u64_le" (var dst) (var ofs) (field (var op) src_id)))
+      (expr (call "fn:safe_store_u64_le" (var dst) (add (var ofs) (i64 8)) (field (var op) dst_id)))
+      (expr (call "fn:safe_store_u64_le" (var dst) (add (var ofs) (i64 16)) (field (var op) hlc_timestamp)))
+      (expr (call "fn:safe_store_u16_le" (var dst) (add (var ofs) (i64 24)) (field (var op) label_id)))
+      (expr (call "fn:safe_store_u16_le" (var dst) (add (var ofs) (i64 26)) (field (var op) flags)))
+      (expr (call "fn:safe_store_u32_le" (var dst) (add (var ofs) (i64 28)) (field (var op) weight_bits)))
+      (ret (i64 32))))
+
+  ;; Decode one 32-byte EdgeMutationOp record from src[ofs..ofs+32).
+  (fn "fn:decode_op" (name "morphekvg_edge_decode_op") (export_c true) (vis public)
+    (params (src (slice u8)) (ofs i64) (out (mut_ref (struct "MorphekvgEdgeOp"))))
+    (ret bool)
+    (effects read_mem write_mem)
+    (body
+      (let slen i64 (slice_len (var src)))
+      (if (or (lt (var ofs) (i64 0))
+          (or (lt (var slen) (i64 32))
+              (gt (var ofs) (sub (var slen) (i64 32)))))
+        (then (ret (bool false)))
+        (else))
+      (field_set out src_id (call "fn:safe_u64_le" (var src) (var ofs)))
+      (field_set out dst_id (call "fn:safe_u64_le" (var src) (add (var ofs) (i64 8))))
+      (field_set out hlc_timestamp (call "fn:safe_u64_le" (var src) (add (var ofs) (i64 16))))
+      (field_set out label_id (call "fn:safe_u16_le" (var src) (add (var ofs) (i64 24))))
+      (field_set out flags (call "fn:safe_u16_le" (var src) (add (var ofs) (i64 26))))
+      (field_set out weight_bits (call "fn:safe_u32_le" (var src) (add (var ofs) (i64 28))))
+      (ret (bool true))))
+
+  ;; Count complete 32-byte EdgeMutationOp records in a WAL chunk (truncates partial tail).
+  (fn "fn:wal_record_count" (name "morphekvg_edge_wal_record_count") (export_c true) (vis public)
+    (params (byte_len i64))
+    (ret i64)
+    (effects pure)
+    (body
+      (if (lte (var byte_len) (i64 0))
+        (then (ret (i64 0)))
+        (else (ret (div (var byte_len) (i64 32)))))))
+
+  ;; LWW timestamp precedence for edge updates/deletes (exact >= tie-break).
+  (fn "fn:edge_lww_accept" (name "morphekvg_edge_lww_accept") (export_c true) (vis public)
+    (params (incoming_hlc u64) (existing_hlc u64))
+    (ret bool)
+    (effects pure)
+    (body
+      (ret (gte (var incoming_hlc) (var existing_hlc)))))
+
+  (test "test:edge_wal_record_count_truncates_tail"
+    (target "fn:wal_record_count")
+    (args (i64 100))
+    (expect (i64 3)))
+
+  (test "test:edge_delete_flag"
+    (target "fn:flag_is_delete")
+    (args (u32 32769))
+    (expect (bool true)))
+)

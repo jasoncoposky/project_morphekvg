@@ -1,0 +1,8 @@
+build/
+build-*/
+telos/.telos_ws/
+*.wal
+*.tmp
+*.o
+*.a
+.DS_Store

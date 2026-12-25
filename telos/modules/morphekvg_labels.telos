@@ -1,0 +1,111 @@
+(module "morphekvg_labels"
+  (ir_version 10)
+
+  ;; Dictionary-encoded 1-indexed relationship label codecs (exact parity with l3kvg::LabelRegistry).
+  ;; ID 0 is reserved for NONE / invalid; valid label IDs are 1..65535.
+  ;; Persistence binary entry format: [label_id: u16 LE][len: u16 LE][utf8 bytes]
+
+  (struct "MorphekvgLabelEntry" (vis public)
+    (field valid bool)
+    (field label_id u32)
+    (field str_off i64)
+    (field str_len i64)
+    (field next_pos i64))
+
+  (fn "fn:safe_u16_le" (name "morphekvg_labels_safe_u16_le") (vis private)
+    (params (s (slice u8)) (ofs i64))
+    (ret u32)
+    (effects read_mem)
+    (body
+      (if (and (gte (var ofs) (i64 0)) (lte (var ofs) (sub (slice_len (var s)) (i64 2))))
+        (then (ret (cast u32 (slice_load_u16_le (var s) (var ofs)))))
+        (else (ret (u32 0))))))
+
+  (fn "fn:safe_store_u16_le" (name "morphekvg_labels_safe_store_u16_le") (vis private)
+    (params (dst (mut_slice u8)) (ofs i64) (v u32))
+    (ret void)
+    (effects write_mem)
+    (body
+      (if (and (gte (var ofs) (i64 0)) (lte (var ofs) (sub (slice_len (var dst)) (i64 2))))
+        (then (slice_store_u16_le dst (var ofs) (var v)))
+        (else))
+      (ret)))
+
+  (fn "fn:safe_copy_at" (name "morphekvg_labels_safe_copy_at") (vis private)
+    (params (dst (mut_slice u8)) (ofs i64) (src (slice u8)))
+    (ret void)
+    (effects read_mem write_mem)
+    (body
+      (let slen i64 (slice_len (var src)))
+      (let dlen i64 (slice_len (var dst)))
+      (if (and (gt (var slen) (i64 0))
+          (and (gte (var ofs) (i64 0))
+          (and (lte (var slen) (var dlen))
+               (lte (var ofs) (sub (var dlen) (var slen))))))
+        (then (slice_copy (var dst) (var ofs) (var src) (i64 0) (var slen)))
+        (else))
+      (ret)))
+
+  ;; Validate that a 1-indexed label ID is in [1, 65535].
+  (fn "fn:is_valid_id" (name "morphekvg_labels_is_valid_id") (export_c true) (vis public)
+    (params (label_id u32))
+    (ret bool)
+    (effects pure)
+    (body
+      (ret (and (gte (var label_id) (u32 1)) (lte (var label_id) (u32 65535))))))
+
+  ;; Encode one dictionary entry [id:2][len:2][bytes] into dst[ofs..].
+  (fn "fn:encode_entry" (name "morphekvg_labels_encode_entry") (export_c true) (vis public)
+    (params (label_id u32) (label (slice u8)) (dst (mut_slice u8)) (ofs i64))
+    (ret i64)
+    (effects read_mem write_mem)
+    (body
+      (let llen i64 (slice_len (var label)))
+      (if (or (not (call "fn:is_valid_id" (var label_id)))
+          (or (lte (var llen) (i64 0)) (gt (var llen) (i64 65535))))
+        (then (ret (i64 -1)))
+        (else))
+      (let need i64 (add (i64 4) (var llen)))
+      (let dlen i64 (slice_len (var dst)))
+      (if (or (lt (var ofs) (i64 0))
+          (or (lt (var dlen) (var need))
+              (gt (var ofs) (sub (var dlen) (var need)))))
+        (then (ret (i64 -1)))
+        (else))
+      (expr (call "fn:safe_store_u16_le" (var dst) (var ofs) (var label_id)))
+      (expr (call "fn:safe_store_u16_le" (var dst) (add (var ofs) (i64 2)) (cast u32 (var llen))))
+      (expr (call "fn:safe_copy_at" (var dst) (add (var ofs) (i64 4)) (var label)))
+      (ret (var need))))
+
+  ;; Decode one dictionary entry [id:2][len:2][bytes] at byte offset `pos`.
+  (fn "fn:decode_entry" (name "morphekvg_labels_decode_entry") (export_c true) (vis public)
+    (params (buf (slice u8)) (pos i64))
+    (ret (struct "MorphekvgLabelEntry"))
+    (effects read_mem)
+    (body
+      (let n i64 (slice_len (var buf)))
+      (if (or (lt (var pos) (i64 0))
+          (or (lt (var n) (i64 4))
+              (gt (var pos) (sub (var n) (i64 4)))))
+        (then (ret (struct_init "MorphekvgLabelEntry" (bool false) (u32 0) (i64 0) (i64 0) (var pos))))
+        (else))
+      (let lid u32 (call "fn:safe_u16_le" (var buf) (var pos)))
+      (let llen i64 (cast i64 (call "fn:safe_u16_le" (var buf) (add (var pos) (i64 2)))))
+      (let soff i64 (add (var pos) (i64 4)))
+      (if (or (not (call "fn:is_valid_id" (var lid)))
+          (or (lte (var llen) (i64 0))
+              (gt (var llen) (sub (var n) (var soff)))))
+        (then (ret (struct_init "MorphekvgLabelEntry" (bool false) (u32 0) (i64 0) (i64 0) (var pos))))
+        (else))
+      (ret (struct_init "MorphekvgLabelEntry" (bool true) (var lid) (var soff) (var llen) (add (var soff) (var llen))))))
+
+  (test "test:labels_zero_reserved"
+    (target "fn:is_valid_id")
+    (args (u32 0))
+    (expect (bool false)))
+
+  (test "test:labels_one_valid"
+    (target "fn:is_valid_id")
+    (args (u32 1))
+    (expect (bool true)))
+)

@@ -1,0 +1,29 @@
+{
+  "build": {
+    "artifact_kind": "lib",
+    "cpu": "generic",
+    "lto": true,
+    "opt_level": "O3"
+  },
+  "default_format": "sexpr",
+  "modules": [
+    {
+      "name": "morphekvg_federation",
+      "path": "modules/morphekvg_federation.telos"
+    },
+    {
+      "name": "morphekvg_key",
+      "path": "modules/morphekvg_key.telos"
+    },
+    {
+      "name": "morphekvg_edge",
+      "path": "modules/morphekvg_edge.telos"
+    },
+    {
+      "name": "morphekvg_labels",
+      "path": "modules/morphekvg_labels.telos"
+    }
+  ],
+  "schema_version": 1,
+  "workspace_name": "morphekvg_telos"
+}
