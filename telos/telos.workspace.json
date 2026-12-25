@@ -34,6 +34,18 @@
     {
       "name": "morphekvg_simd_filter",
       "path": "modules/morphekvg_simd_filter.telos"
+    },
+    {
+      "name": "morphekvg_cdc",
+      "path": "modules/morphekvg_cdc.telos"
+    },
+    {
+      "name": "morphekvg_batch",
+      "path": "modules/morphekvg_batch.telos"
+    },
+    {
+      "name": "morphekvg_engine",
+      "path": "modules/morphekvg_engine.telos"
     }
   ],
   "schema_version": 1,

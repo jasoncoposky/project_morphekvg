@@ -1,0 +1,140 @@
+(module "morphekvg_engine"
+  (ir_version 10)
+  (import "morphekvg_federation" (as "fed"))
+  (import "morphekvg_adjacency" (as "adj"))
+  (import "morphekvg_batch" (as "batch"))
+
+  ;; Privileged UID checks (ADMIN_UID=0, INTERNAL_UID=0xFFFFFFFF=4294967295)
+  (fn "fn:is_privileged_uid" (name "morphekvg_engine_is_privileged_uid") (export_c true) (vis public)
+    (params (principal_id u32))
+    (ret bool)
+    (effects pure)
+    (ensures (eq (var result) (or (eq (var principal_id) (u32 0)) (eq (var principal_id) (u32 4294967295)))))
+    (body
+      (ret (or (eq (var principal_id) (u32 0))
+               (eq (var principal_id) (u32 4294967295))))))
+
+  (fn "fn:can_write_system_key" (name "morphekvg_engine_can_write_system_key") (export_c true) (vis public)
+    (params (principal_id u32))
+    (ret bool)
+    (effects pure)
+    (ensures (eq (var result) (eq (var principal_id) (u32 0))))
+    (body
+      (ret (eq (var principal_id) (u32 0)))))
+
+  ;; Node RMW lock stripe (64 stripes)
+  (fn "fn:rmw_stripe" (name "morphekvg_engine_rmw_stripe") (export_c true) (vis public)
+    (params (node_id u64))
+    (ret u64)
+    (effects pure)
+    (ensures (lt (var result) (u64 64)))
+    (body
+      (ret (& (var node_id) (u64 63)))))
+
+  ;; Cache shard routing (power-of-two fast path, guaranteed < num_shards when num_shards > 0)
+  (fn "fn:cache_shard" (name "morphekvg_engine_cache_shard") (export_c true) (vis public)
+    (params (node_id u64) (num_shards u64))
+    (ret u64)
+    (effects pure)
+    (body
+      (if (eq (var num_shards) (u64 0))
+        (then (ret (u64 0)))
+        (else))
+      (if (eq (& (var num_shards) (sub (var num_shards) (u64 1))) (u64 0))
+        (then (ret (& (var node_id) (sub (var num_shards) (u64 1)))))
+        (else))
+      (let r u64 (rem (var node_id) (var num_shards)))
+      (if (lt (var r) (var num_shards))
+        (then (ret (var r)))
+        (else (ret (u64 0))))))
+
+  ;; Node edge-label 64-bit Bloom filter helpers
+  (fn "fn:bloom_bit" (name "morphekvg_engine_bloom_bit") (export_c true) (vis public)
+    (params (label_hash u64))
+    (ret u64)
+    (effects pure)
+    (ensures (neq (var result) (u64 0)))
+    (body
+      (ret (<< (u64 1) (& (var label_hash) (u64 63))))))
+
+  (fn "fn:bloom_might_have" (name "morphekvg_engine_bloom_might_have") (export_c true) (vis public)
+    (params (bloom_word u64) (label_hash u64))
+    (ret bool)
+    (effects pure)
+    (body
+      (if (eq (var bloom_word) (u64 0))
+        (then (ret (bool true)))
+        (else))
+      (let bit u64 (call "fn:bloom_bit" (var label_hash)))
+      (ret (neq (& (var bloom_word) (var bit)) (u64 0)))))
+
+  ;; Detect binary Morphe Object (0x06) or Array (0x07) with at least 96-byte PackedNodeLayout.
+  (fn "fn:is_packed_morphe" (name "morphekvg_engine_is_packed_morphe") (export_c true) (vis public)
+    (params (buf (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (body
+      (if (lt (slice_len (var buf)) (i64 96))
+        (then (ret (bool false)))
+        (else))
+      (let b0 u8 (slice_index (var buf) (i64 0)))
+      (ret (or (eq (var b0) (cast u8 (u32 6)))
+               (eq (var b0) (cast u8 (u32 7)))))))
+
+  ;; Check if key is a canonical 20-byte node key: "n:{<16-hex>}"
+  (fn "fn:is_hex_char" (name "morphekvg_engine_is_hex_char") (vis private)
+    (params (ch u8))
+    (ret bool)
+    (effects pure)
+    (body
+      (let c u32 (cast u32 (var ch)))
+      (ret (or (and (gte (var c) (u32 48)) (lte (var c) (u32 57)))
+           (or (and (gte (var c) (u32 97)) (lte (var c) (u32 102)))
+               (and (gte (var c) (u32 65)) (lte (var c) (u32 70))))))))
+
+  (fn "fn:is_node_key" (name "morphekvg_engine_is_node_key") (export_c true) (vis public)
+    (params (key (slice u8)))
+    (ret bool)
+    (effects read_mem)
+    (body
+      (if (neq (slice_len (var key)) (i64 20))
+        (then (ret (bool false)))
+        (else))
+      ;; 'n'=110, ':'=58, '{'=123, '}'=125
+      (if (or (neq (slice_index (var key) (i64 0)) (cast u8 (u32 110)))
+          (or (neq (slice_index (var key) (i64 1)) (cast u8 (u32 58)))
+          (or (neq (slice_index (var key) (i64 2)) (cast u8 (u32 123)))
+              (neq (slice_index (var key) (i64 19)) (cast u8 (u32 125))))))
+        (then (ret (bool false)))
+        (else))
+      (let ok bool (bool true))
+      (let i i64 (i64 3))
+      (while (lt (var i) (i64 19))
+        (invariant
+          (gte (var i) (i64 3))
+          (lte (var i) (i64 19)))
+        (decreases (sub (i64 19) (var i)))
+        (body
+          (if (not (call "fn:is_hex_char" (slice_index (var key) (var i))))
+            (then
+              (set ok (bool false))
+              (set i (i64 19)))
+            (else
+              (set i (add (var i) (i64 1)))))))
+      (ret (var ok))))
+
+  (test "test:admin_writes_sys"
+    (target "fn:can_write_system_key")
+    (args (u32 0))
+    (expect (bool true)))
+
+  (test "test:non_admin_denied_sys"
+    (target "fn:can_write_system_key")
+    (args (u32 42))
+    (expect (bool false)))
+
+  (test "test:bloom_empty_matches"
+    (target "fn:bloom_might_have")
+    (args (u64 0) (u64 12345))
+    (expect (bool true)))
+)

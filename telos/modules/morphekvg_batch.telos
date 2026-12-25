@@ -1,0 +1,88 @@
+(module "morphekvg_batch"
+  (ir_version 10)
+  (import "morphekvg_edge" (as "edge"))
+
+  ;; MutationBatch op codes:
+  ;;   0=PutRaw, 1=PutNode, 2=AddEdge, 3=DelRaw, 4=DelNode, 5=DelEdge, 6=IncNodeInt, 7=CasRaw
+  (fn "fn:is_valid_op" (name "morphekvg_batch_is_valid_op") (export_c true) (vis public)
+    (params (op u32))
+    (ret bool)
+    (effects pure)
+    (ensures (eq (var result) (lte (var op) (u32 7))))
+    (body
+      (ret (lte (var op) (u32 7)))))
+
+  (fn "fn:touches_adjacency" (name "morphekvg_batch_touches_adjacency") (export_c true) (vis public)
+    (params (op u32))
+    (ret bool)
+    (effects pure)
+    (body
+      (ret (or (eq (var op) (u32 2))
+           (or (eq (var op) (u32 4))
+               (eq (var op) (u32 5)))))))
+
+  (fn "fn:touches_kv" (name "morphekvg_batch_touches_kv") (export_c true) (vis public)
+    (params (op u32))
+    (ret bool)
+    (effects pure)
+    (body
+      (ret (or (eq (var op) (u32 0))
+           (or (eq (var op) (u32 1))
+           (or (eq (var op) (u32 3))
+           (or (eq (var op) (u32 4))
+           (or (eq (var op) (u32 6))
+               (eq (var op) (u32 7))))))))))
+
+  ;; 256-stripe lock routing for concurrent edge mutations (exact parity with l3kvg::Engine::edge_stripe).
+  (fn "fn:edge_stripe" (name "morphekvg_batch_edge_stripe") (export_c true) (vis public)
+    (params (src_id u64) (dst_id u64))
+    (ret u64)
+    (effects pure)
+    (ensures (lt (var result) (u64 256)))
+    (body
+      (let a u64 (mul (var src_id) (u64 11400714819323198485)))
+      (let b u64 (mul (var dst_id) (u64 13787848793156543929)))
+      (let h u64 (^ (var a) (var b)))
+      (ret (& (^ (var h) (>> (var h) (u64 32))) (u64 255)))))
+
+  ;; Recovery heuristic: trigger binary edge WAL compaction if bloated with tombstones/updates.
+  (fn "fn:wal_compact_needed" (name "morphekvg_batch_wal_compact_needed") (export_c true) (vis public)
+    (params (wal_bytes u64) (recovered_edges u64) (active_edges u64))
+    (ret bool)
+    (effects pure)
+    (body
+      ;; 16 MiB = 16777216, 128 MiB = 134217728
+      (let small_bloat bool (and (gt (var wal_bytes) (u64 16777216))
+                                 (and (lte (var active_edges) (u64 4611686018427387903))
+                                      (gt (var recovered_edges) (mul (var active_edges) (u64 2))))))
+      (let large_bloat bool (and (gt (var wal_bytes) (u64 134217728))
+                                 (and (lte (var active_edges) (u64 9223372036854700000))
+                                      (gt (var recovered_edges) (add (var active_edges) (u64 50000))))))
+      (ret (or (var small_bloat) (var large_bloat)))))
+
+  ;; Edge flags builder for Engine::add_edge (ensures FLAG_ACTIVE is always set).
+  (fn "fn:make_add_edge_flags" (name "morphekvg_batch_make_add_edge_flags") (export_c true) (vis public)
+    (params (has_props bool))
+    (ret u32)
+    (effects pure)
+    (ensures (neq (& (var result) (u32 1)) (u32 0)))
+    (body
+      (if (var has_props)
+        (then (ret (u32 3)))
+        (else (ret (u32 1))))))
+
+  (test "test:valid_op_cas"
+    (target "fn:is_valid_op")
+    (args (u32 7))
+    (expect (bool true)))
+
+  (test "test:touches_adj_add_edge"
+    (target "fn:touches_adjacency")
+    (args (u32 2))
+    (expect (bool true)))
+
+  (test "test:make_add_edge_flags_props"
+    (target "fn:make_add_edge_flags")
+    (args (bool true))
+    (expect (u32 3)))
+)

@@ -1,0 +1,192 @@
+(module "morphekvg_cdc"
+  (ir_version 10)
+  (import "morphekvg_key" (as "key"))
+
+  ;; Graph CDC Op codes:
+  ;;   1=NODE_PUT, 2=NODE_DEL, 3=EDGE_PUT, 4=EDGE_DEL, 5=KV_PUT, 6=KV_DEL
+  (fn "fn:is_valid_op" (name "morphekvg_cdc_is_valid_op") (export_c true) (vis public)
+    (params (op u32))
+    (ret bool)
+    (effects pure)
+    (ensures (eq (var result) (and (gte (var op) (u32 1)) (lte (var op) (u32 6)))))
+    (body
+      (ret (and (gte (var op) (u32 1)) (lte (var op) (u32 6))))))
+
+  (fn "fn:should_drop" (name "morphekvg_cdc_should_drop") (export_c true) (vis public)
+    (params (approx_queued u64) (max_queue_size u64))
+    (ret bool)
+    (effects pure)
+    (body
+      (ret (gte (var approx_queued) (var max_queue_size)))))
+
+  (fn "fn:safe_set_u8" (name "morphekvg_cdc_safe_set_u8") (vis private)
+    (params (dst (mut_slice u8)) (ofs i64) (val u8))
+    (ret void)
+    (effects write_mem)
+    (body
+      (if (and (gte (var ofs) (i64 0)) (lt (var ofs) (slice_len (var dst))))
+        (then (slice_set dst (var ofs) (var val)))
+        (else))
+      (ret)))
+
+  (fn "fn:safe_copy_at" (name "morphekvg_cdc_safe_copy_at") (vis private)
+    (params (dst (mut_slice u8)) (ofs i64) (src (slice u8)))
+    (ret void)
+    (effects read_mem write_mem)
+    (body
+      (let slen i64 (slice_len (var src)))
+      (let dlen i64 (slice_len (var dst)))
+      (if (and (gt (var slen) (i64 0))
+          (and (gte (var ofs) (i64 0))
+          (and (lte (var slen) (var dlen))
+               (lte (var ofs) (sub (var dlen) (var slen))))))
+        (then (slice_copy (var dst) (var ofs) (var src) (i64 0) (var slen)))
+        (else))
+      (ret)))
+
+  ;; Detect "connect:" (8 bytes) or ">" (1 byte) ZMQ_XPUB connect-mode prefix.
+  (fn "fn:connect_prefix_len" (name "morphekvg_cdc_connect_prefix_len") (export_c true) (vis public)
+    (params (ep (slice u8)))
+    (ret i64)
+    (effects read_mem)
+    (ensures (and (gte (var result) (i64 0)) (lte (var result) (i64 8))))
+    (body
+      (let n i64 (slice_len (var ep)))
+      (if (lte (var n) (i64 0))
+        (then (ret (i64 0)))
+        (else))
+      ;; '>' = 62
+      (if (eq (slice_index (var ep) (i64 0)) (cast u8 (u32 62)))
+        (then (ret (i64 1)))
+        (else))
+      ;; "connect:" = 99, 111, 110, 110, 101, 99, 116, 58
+      (if (gte (var n) (i64 8))
+        (then
+          (if (and (eq (slice_index (var ep) (i64 0)) (cast u8 (u32 99)))
+              (and (eq (slice_index (var ep) (i64 1)) (cast u8 (u32 111)))
+              (and (eq (slice_index (var ep) (i64 2)) (cast u8 (u32 110)))
+              (and (eq (slice_index (var ep) (i64 3)) (cast u8 (u32 110)))
+              (and (eq (slice_index (var ep) (i64 4)) (cast u8 (u32 101)))
+              (and (eq (slice_index (var ep) (i64 5)) (cast u8 (u32 99)))
+              (and (eq (slice_index (var ep) (i64 6)) (cast u8 (u32 116)))
+                   (eq (slice_index (var ep) (i64 7)) (cast u8 (u32 58))))))))))
+            (then (ret (i64 8)))
+            (else)))
+        (else))
+      (ret (i64 0))))
+
+  ;; Write "graph." = 103, 114, 97, 112, 104, 46
+  (fn "fn:write_graph_dot" (name "morphekvg_cdc_write_graph_dot") (vis private)
+    (params (dst (mut_slice u8)))
+    (ret void)
+    (effects write_mem)
+    (body
+      (expr (call "fn:safe_set_u8" (var dst) (i64 0) (cast u8 (u32 103))))
+      (expr (call "fn:safe_set_u8" (var dst) (i64 1) (cast u8 (u32 114))))
+      (expr (call "fn:safe_set_u8" (var dst) (i64 2) (cast u8 (u32 97))))
+      (expr (call "fn:safe_set_u8" (var dst) (i64 3) (cast u8 (u32 112))))
+      (expr (call "fn:safe_set_u8" (var dst) (i64 4) (cast u8 (u32 104))))
+      (expr (call "fn:safe_set_u8" (var dst) (i64 5) (cast u8 (u32 46))))
+      (ret)))
+
+  ;; Write "put." (112, 117, 116, 46) or "del." (100, 101, 108, 46) at ofs.
+  (fn "fn:write_verb_dot" (name "morphekvg_cdc_write_verb_dot") (vis private)
+    (params (dst (mut_slice u8)) (ofs i64) (is_del bool))
+    (ret void)
+    (effects write_mem)
+    (body
+      (if (var is_del)
+        (then
+          (expr (call "fn:safe_set_u8" (var dst) (var ofs) (cast u8 (u32 100))))
+          (expr (call "fn:safe_set_u8" (var dst) (add (var ofs) (i64 1)) (cast u8 (u32 101))))
+          (expr (call "fn:safe_set_u8" (var dst) (add (var ofs) (i64 2)) (cast u8 (u32 108))))
+          (expr (call "fn:safe_set_u8" (var dst) (add (var ofs) (i64 3)) (cast u8 (u32 46)))))
+        (else
+          (expr (call "fn:safe_set_u8" (var dst) (var ofs) (cast u8 (u32 112))))
+          (expr (call "fn:safe_set_u8" (var dst) (add (var ofs) (i64 1)) (cast u8 (u32 117))))
+          (expr (call "fn:safe_set_u8" (var dst) (add (var ofs) (i64 2)) (cast u8 (u32 116))))
+          (expr (call "fn:safe_set_u8" (var dst) (add (var ofs) (i64 3)) (cast u8 (u32 46))))))
+      (ret)))
+
+  ;; Format node topic: "graph.node.put.<hex16>" or "graph.node.del.<hex16>" (exact 31 bytes).
+  (fn "fn:format_node_topic" (name "morphekvg_cdc_format_node_topic") (export_c true) (vis public)
+    (params (is_del bool) (node_id u64) (dst (mut_slice u8)))
+    (ret i64)
+    (effects write_mem)
+    (ensures (or (eq (var result) (i64 -1)) (eq (var result) (i64 31))))
+    (body
+      (if (lt (slice_len (var dst)) (i64 31))
+        (then (ret (i64 -1)))
+        (else))
+      (expr (call "fn:write_graph_dot" (var dst)))
+      ;; "node." = 110, 111, 100, 101, 46
+      (expr (call "fn:safe_set_u8" (var dst) (i64 6) (cast u8 (u32 110))))
+      (expr (call "fn:safe_set_u8" (var dst) (i64 7) (cast u8 (u32 111))))
+      (expr (call "fn:safe_set_u8" (var dst) (i64 8) (cast u8 (u32 100))))
+      (expr (call "fn:safe_set_u8" (var dst) (i64 9) (cast u8 (u32 101))))
+      (expr (call "fn:safe_set_u8" (var dst) (i64 10) (cast u8 (u32 46))))
+      (expr (call "fn:write_verb_dot" (var dst) (i64 11) (var is_del)))
+      (let _h i64 (call "key::fn:format_hex64" (var node_id) (var dst) (i64 15)))
+      (ret (i64 31))))
+
+  ;; Format edge topic: "graph.edge.put.<label>.<src_hex16>" (exact 32 + label_len bytes).
+  (fn "fn:format_edge_topic" (name "morphekvg_cdc_format_edge_topic") (export_c true) (vis public)
+    (params (is_del bool) (label (slice u8)) (src_id u64) (dst (mut_slice u8)))
+    (ret i64)
+    (effects read_mem write_mem)
+    (body
+      (let llen i64 (slice_len (var label)))
+      (if (gt (var llen) (i64 960))
+        (then (ret (i64 -1)))
+        (else))
+      (let need i64 (add (i64 32) (var llen)))
+      (if (lt (slice_len (var dst)) (var need))
+        (then (ret (i64 -1)))
+        (else))
+      (expr (call "fn:write_graph_dot" (var dst)))
+      ;; "edge." = 101, 100, 103, 101, 46
+      (expr (call "fn:safe_set_u8" (var dst) (i64 6) (cast u8 (u32 101))))
+      (expr (call "fn:safe_set_u8" (var dst) (i64 7) (cast u8 (u32 100))))
+      (expr (call "fn:safe_set_u8" (var dst) (i64 8) (cast u8 (u32 103))))
+      (expr (call "fn:safe_set_u8" (var dst) (i64 9) (cast u8 (u32 101))))
+      (expr (call "fn:safe_set_u8" (var dst) (i64 10) (cast u8 (u32 46))))
+      (expr (call "fn:write_verb_dot" (var dst) (i64 11) (var is_del)))
+      (expr (call "fn:safe_copy_at" (var dst) (i64 15) (var label)))
+      (let dot_pos i64 (add (i64 15) (var llen)))
+      (expr (call "fn:safe_set_u8" (var dst) (var dot_pos) (cast u8 (u32 46))))
+      (let _h i64 (call "key::fn:format_hex64" (var src_id) (var dst) (add (var dot_pos) (i64 1))))
+      (ret (var need))))
+
+  ;; Format KV topic: "graph.kv.put.<key>" or "graph.kv.del.<key>" (exact 13 + key_len bytes).
+  (fn "fn:format_kv_topic" (name "morphekvg_cdc_format_kv_topic") (export_c true) (vis public)
+    (params (is_del bool) (key (slice u8)) (dst (mut_slice u8)))
+    (ret i64)
+    (effects read_mem write_mem)
+    (body
+      (let klen i64 (slice_len (var key)))
+      (if (gt (var klen) (i64 4096))
+        (then (ret (i64 -1)))
+        (else))
+      (let need i64 (add (i64 13) (var klen)))
+      (if (lt (slice_len (var dst)) (var need))
+        (then (ret (i64 -1)))
+        (else))
+      (expr (call "fn:write_graph_dot" (var dst)))
+      ;; "kv." = 107, 118, 46
+      (expr (call "fn:safe_set_u8" (var dst) (i64 6) (cast u8 (u32 107))))
+      (expr (call "fn:safe_set_u8" (var dst) (i64 7) (cast u8 (u32 118))))
+      (expr (call "fn:safe_set_u8" (var dst) (i64 8) (cast u8 (u32 46))))
+      (expr (call "fn:write_verb_dot" (var dst) (i64 9) (var is_del)))
+      (expr (call "fn:safe_copy_at" (var dst) (i64 13) (var key)))
+      (ret (var need))))
+
+  (test "test:valid_op_edge_put"
+    (target "fn:is_valid_op")
+    (args (u32 3))
+    (expect (bool true)))
+
+  (test "test:invalid_op_zero"
+    (target "fn:is_valid_op")
+    (args (u32 0))
+    (expect (bool false)))
+)
