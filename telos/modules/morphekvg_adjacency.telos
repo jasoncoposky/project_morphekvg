@@ -1,0 +1,126 @@
+(module "morphekvg_adjacency"
+  (ir_version 10)
+  (import "morphekvg_federation" (as "fed"))
+  (import "morphekvg_edge" (as "edge"))
+
+  ;; VertexRecord bit-field invariants:
+  ;;   bit  [31]:    FLAG_PROMOTED (0x80000000 = 2147483648)
+  ;;   bits [30..0]: out_degree    (DEGREE_MASK = 0x7FFFFFFF = 2147483647)
+  ;;   inlined iff !is_promoted && out_degree > 0
+
+  (fn "fn:vertex_is_promoted" (name "morphekvg_adj_vertex_is_promoted") (export_c true) (vis public)
+    (params (out_degree_word u32))
+    (ret bool)
+    (effects pure)
+    (ensures (eq (var result) (neq (& (var out_degree_word) (u32 2147483648)) (u32 0))))
+    (body
+      (ret (neq (& (var out_degree_word) (u32 2147483648)) (u32 0)))))
+
+  (fn "fn:vertex_is_inlined" (name "morphekvg_adj_vertex_is_inlined") (export_c true) (vis public)
+    (params (out_degree_word u32))
+    (ret bool)
+    (effects pure)
+    (body
+      (let promoted bool (call "fn:vertex_is_promoted" (var out_degree_word)))
+      (ret (and (not (var promoted)) (gt (var out_degree_word) (u32 0))))))
+
+  (fn "fn:vertex_out_degree" (name "morphekvg_adj_vertex_out_degree") (export_c true) (vis public)
+    (params (out_degree_word u32))
+    (ret u32)
+    (effects pure)
+    (ensures (lte (var result) (u32 2147483647)))
+    (body
+      (ret (& (var out_degree_word) (u32 2147483647)))))
+
+  (fn "fn:vertex_pack_promoted" (name "morphekvg_adj_vertex_pack_promoted") (export_c true) (vis public)
+    (params (deg u32))
+    (ret u32)
+    (effects pure)
+    (ensures (neq (& (var result) (u32 2147483648)) (u32 0)))
+    (body
+      (ret (| (& (var deg) (u32 2147483647)) (u32 2147483648)))))
+
+  ;; AdjacencyPage (4096B, 170 PackedEdges) and SmallInBlock (64B, 2 PackedEdges) bounds.
+  (fn "fn:page_has_space" (name "morphekvg_adj_page_has_space") (export_c true) (vis public)
+    (params (count u32))
+    (ret bool)
+    (effects pure)
+    (ensures (eq (var result) (lt (var count) (u32 170))))
+    (body
+      (ret (lt (var count) (u32 170)))))
+
+  (fn "fn:small_in_has_space" (name "morphekvg_adj_small_in_has_space") (export_c true) (vis public)
+    (params (count u32))
+    (ret bool)
+    (effects pure)
+    (ensures (eq (var result) (lt (var count) (u32 2))))
+    (body
+      (ret (lt (var count) (u32 2)))))
+
+  ;; Canonical deadlock-free dual-shard lock ordering for cross-shard add_edge/del_edge.
+  (fn "fn:lock_order_first" (name "morphekvg_adj_lock_order_first") (export_c true) (vis public)
+    (params (src_id u64) (dst_id u64))
+    (ret u64)
+    (effects pure)
+    (ensures (lt (var result) (u64 64)))
+    (body
+      (let s1 u64 (call "fed::fn:shard_index" (var src_id)))
+      (let s2 u64 (call "fed::fn:shard_index" (var dst_id)))
+      (if (lte (var s1) (var s2))
+        (then (ret (var s1)))
+        (else (ret (var s2))))))
+
+  (fn "fn:lock_order_second" (name "morphekvg_adj_lock_order_second") (export_c true) (vis public)
+    (params (src_id u64) (dst_id u64))
+    (ret u64)
+    (effects pure)
+    (ensures (lt (var result) (u64 64)))
+    (body
+      (let s1 u64 (call "fed::fn:shard_index" (var src_id)))
+      (let s2 u64 (call "fed::fn:shard_index" (var dst_id)))
+      (if (lte (var s1) (var s2))
+        (then (ret (var s2)))
+        (else (ret (var s1))))))
+
+  ;; Verified in-place edge flag merge preserving FLAG_ACTIVE (1), FLAG_HAS_PROPERTIES (2), FLAG_DIRECTED (4).
+  (fn "fn:merge_edge_flags" (name "morphekvg_adj_merge_edge_flags") (export_c true) (vis public)
+    (params (existing_flags u32) (incoming_flags u32))
+    (ret u32)
+    (effects pure)
+    (ensures (neq (& (var result) (u32 1)) (u32 0)))
+    (body
+      (let dir u32 (& (var incoming_flags) (u32 4)))
+      (let base u32 (| (| (var existing_flags) (var dir)) (u32 1)))
+      (if (call "edge::fn:flag_has_properties" (var incoming_flags))
+        (then (ret (| (var base) (u32 2))))
+        (else (ret (var base))))))
+
+  ;; Page pointer safety check: page must belong to expected shard and fall within pool bounds.
+  (fn "fn:page_in_shard_bounds" (name "morphekvg_adj_page_in_shard_bounds") (export_c true) (vis public)
+    (params (page_id u32) (expected_shard u32) (pool_size u32))
+    (ret bool)
+    (effects pure)
+    (body
+      (if (eq (var page_id) (u32 0))
+        (then (ret (bool false)))
+        (else))
+      (let ps u32 (call "fed::fn:page_decode_shard" (var page_id)))
+      (let pl u32 (call "fed::fn:page_decode_local" (var page_id)))
+      (ret (and (eq (var ps) (var expected_shard))
+                (lt (var pl) (var pool_size))))))
+
+  (test "test:vertex_pack_promoted"
+    (target "fn:vertex_is_promoted")
+    (args (u32 2147483650))
+    (expect (bool true)))
+
+  (test "test:vertex_inlined"
+    (target "fn:vertex_is_inlined")
+    (args (u32 1))
+    (expect (bool true)))
+
+  (test "test:page_capacity_full"
+    (target "fn:page_has_space")
+    (args (u32 170))
+    (expect (bool false)))
+)

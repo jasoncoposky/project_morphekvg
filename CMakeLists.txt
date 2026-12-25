@@ -91,6 +91,23 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKVG_BUILD_TESTS)
     endif()
     add_test(NAME test_morphekvg_wave1 COMMAND test_morphekvg_wave1)
 
+    add_executable(test_morphekvg_wave2
+        tests/test_wave2_bifurcated_substrate.cpp
+    )
+    target_link_libraries(test_morphekvg_wave2 PRIVATE morphekvg::engine gtest_main)
+    if(NOT MSVC)
+        target_compile_options(test_morphekvg_wave2 PRIVATE -O3 -march=native -Wall -Wextra)
+    endif()
+    add_test(NAME test_morphekvg_wave2 COMMAND test_morphekvg_wave2)
+
+    add_executable(bench_morphekvg_wave2_parity
+        benchmarks/bench_wave2_parity.cpp
+    )
+    target_link_libraries(bench_morphekvg_wave2_parity PRIVATE morphekvg::engine)
+    if(NOT MSVC)
+        target_compile_options(bench_morphekvg_wave2_parity PRIVATE -O3 -march=native -Wall -Wextra)
+    endif()
+
     set(_legacy_l3kvg_dir "${CMAKE_CURRENT_SOURCE_DIR}/../l3kvg")
     if(EXISTS "${_legacy_l3kvg_dir}/include/L3KVG/KeyBuilder.hpp")
         add_executable(bench_morphekvg_wave1_parity

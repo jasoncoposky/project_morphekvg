@@ -22,6 +22,18 @@
     {
       "name": "morphekvg_labels",
       "path": "modules/morphekvg_labels.telos"
+    },
+    {
+      "name": "morphekvg_prop_index",
+      "path": "modules/morphekvg_prop_index.telos"
+    },
+    {
+      "name": "morphekvg_adjacency",
+      "path": "modules/morphekvg_adjacency.telos"
+    },
+    {
+      "name": "morphekvg_simd_filter",
+      "path": "modules/morphekvg_simd_filter.telos"
     }
   ],
   "schema_version": 1,
