@@ -178,11 +178,11 @@ public:
         std::string pfx = build_prefix(0, scope, attr);
         pfx.append(val);
         pfx.push_back(':');
-        auto kvs = store_->scan_prefix_kv(pfx, "", limit, morphekv::INTERNAL_UID);
+        auto keys = store_->get_prefix_keys_all_shards(pfx, "", limit, morphekv::INTERNAL_UID);
         std::vector<std::string> out;
-        out.reserve(kvs.size());
-        for (const auto& [k, _] : kvs) {
-            if (k.size() > pfx.size()) out.emplace_back(k.substr(pfx.size()));
+        out.reserve(keys.size());
+        for (const auto& k : keys) {
+            if (k.size() > pfx.size()) out.emplace_back(k.data() + pfx.size(), k.size() - pfx.size());
         }
         return out;
     }
@@ -193,10 +193,10 @@ public:
         std::string base = build_prefix(0, scope, attr);
         const size_t base_len = base.size();
         base.append(val_prefix);
-        auto kvs = store_->scan_prefix_kv(base, "", limit, morphekv::INTERNAL_UID);
+        auto keys = store_->get_prefix_keys_all_shards(base, "", limit, morphekv::INTERNAL_UID);
         std::vector<std::string> out;
-        out.reserve(kvs.size());
-        for (const auto& [k, _] : kvs) {
+        out.reserve(keys.size());
+        for (const auto& k : keys) {
             if (k.size() <= base_len) continue;
             std::string_view rest(k.data() + base_len, k.size() - base_len);
             const size_t colon = rest.find(':');
@@ -220,11 +220,11 @@ public:
 
         while (out.size() < limit) {
             const size_t batch_lim = std::max<size_t>(64, (limit - out.size()) * 2);
-            auto kvs = store_->scan_prefix_kv(pfx, cursor, batch_lim, morphekv::INTERNAL_UID);
-            if (kvs.empty()) break;
+            auto keys = store_->get_prefix_keys_all_shards(pfx, cursor, batch_lim, morphekv::INTERNAL_UID);
+            if (keys.empty()) break;
 
             bool hit_upper = false;
-            for (const auto& [k, _] : kvs) {
+            for (const auto& k : keys) {
                 if (k.size() <= pfx.size() + 17) continue;
                 const std::string_view hex16(k.data() + pfx.size(), 16);
                 if (hex16 > max_hex || (!max_inclusive && hex16 == max_hex)) {
@@ -232,11 +232,11 @@ public:
                     break;
                 }
                 if (hex16 < min_hex || (!min_inclusive && hex16 == min_hex)) continue;
-                out.emplace_back(k.substr(pfx.size() + 17));
+                out.emplace_back(k.data() + pfx.size() + 17, k.size() - pfx.size() - 17);
                 if (out.size() >= limit) break;
             }
-            if (hit_upper || kvs.size() < batch_lim) break;
-            cursor = kvs.back().first;
+            if (hit_upper || keys.size() < batch_lim) break;
+            cursor = keys.back();
         }
         return out;
     }
@@ -247,11 +247,11 @@ public:
         std::string pfx = build_prefix(2, scope, attr);
         pfx.append(unit);
         pfx.push_back(':');
-        auto kvs = store_->scan_prefix_kv(pfx, "", limit, morphekv::INTERNAL_UID);
+        auto keys = store_->get_prefix_keys_all_shards(pfx, "", limit, morphekv::INTERNAL_UID);
         std::vector<std::string> out;
-        out.reserve(kvs.size());
-        for (const auto& [k, _] : kvs) {
-            if (k.size() > pfx.size()) out.emplace_back(k.substr(pfx.size()));
+        out.reserve(keys.size());
+        for (const auto& k : keys) {
+            if (k.size() > pfx.size()) out.emplace_back(k.data() + pfx.size(), k.size() - pfx.size());
         }
         return out;
     }
@@ -280,9 +280,9 @@ public:
             case PropertyOp::Contains: {
                 if (!store_ || scope.empty() || q.attr.empty() || limit == 0) return {};
                 const std::string pfx = build_prefix(0, scope, q.attr);
-                auto kvs = store_->scan_prefix_kv(pfx, "", limit * 4, morphekv::INTERNAL_UID);
+                auto keys = store_->get_prefix_keys_all_shards(pfx, "", limit * 4, morphekv::INTERNAL_UID);
                 std::vector<std::string> out;
-                for (const auto& [k, _] : kvs) {
+                for (const auto& k : keys) {
                     if (k.size() <= pfx.size()) continue;
                     std::string_view rest(k.data() + pfx.size(), k.size() - pfx.size());
                     const size_t colon = rest.find(':');
@@ -302,27 +302,55 @@ public:
                                                         std::string_view overlay_scope,
                                                         const PropertyQuery& q,
                                                         size_t limit = 1000) const {
-        std::set<std::string> merged;
-        if (!base_scope.empty()) {
-            for (auto& e : query(base_scope, q, limit)) merged.insert(std::move(e));
+        std::vector<std::string> base = base_scope.empty()
+                                            ? std::vector<std::string>{}
+                                            : query(base_scope, q, limit);
+        if (overlay_scope.empty()) {
+            if (q.op != PropertyOp::Eq && q.op != PropertyOp::UnitEq) {
+                std::sort(base.begin(), base.end());
+                base.erase(std::unique(base.begin(), base.end()), base.end());
+            }
+            if (base.size() > limit) base.resize(limit);
+            return base;
         }
-        if (!overlay_scope.empty()) {
-            if (store_) {
-                const std::string tpfx = build_prefix(3, overlay_scope, q.attr);
-                auto tkeys = store_->scan_prefix_kv(tpfx, "", limit * 4, morphekv::INTERNAL_UID);
-                for (const auto& [tk, _] : tkeys) {
-                    if (tk.size() <= tpfx.size()) continue;
-                    std::string_view rest(tk.data() + tpfx.size(), tk.size() - tpfx.size());
-                    const size_t colon = rest.find(':');
-                    if (colon != std::string_view::npos) {
-                        merged.erase(std::string(rest.substr(colon + 1)));
-                    }
+
+        std::vector<std::string> tkeys;
+        if (store_) {
+            const std::string tpfx = build_prefix(3, overlay_scope, q.attr);
+            tkeys = store_->get_prefix_keys_all_shards(tpfx, "", limit * 4, morphekv::INTERNAL_UID);
+        }
+        std::vector<std::string> ovl = query(overlay_scope, q, limit);
+
+        // Fast path: untouched overlay (zero tombstones and zero overlay entries) -> zero std::set heap churn
+        if (tkeys.empty() && ovl.empty()) {
+            if (q.op != PropertyOp::Eq && q.op != PropertyOp::UnitEq) {
+                std::sort(base.begin(), base.end());
+                base.erase(std::unique(base.begin(), base.end()), base.end());
+            }
+            if (base.size() > limit) base.resize(limit);
+            return base;
+        }
+
+        std::set<std::string> merged;
+        for (auto& e : base) merged.insert(std::move(e));
+        if (!tkeys.empty()) {
+            const std::string tpfx = build_prefix(3, overlay_scope, q.attr);
+            for (const auto& tk : tkeys) {
+                if (tk.size() <= tpfx.size()) continue;
+                std::string_view rest(tk.data() + tpfx.size(), tk.size() - tpfx.size());
+                const size_t colon = rest.find(':');
+                if (colon != std::string_view::npos) {
+                    merged.erase(std::string(rest.substr(colon + 1)));
                 }
             }
-            for (auto& e : query(overlay_scope, q, limit)) merged.insert(std::move(e));
         }
-        std::vector<std::string> out(merged.begin(), merged.end());
-        if (out.size() > limit) out.resize(limit);
+        for (auto& e : ovl) merged.insert(std::move(e));
+        std::vector<std::string> out;
+        out.reserve(std::min(merged.size(), limit));
+        for (auto& e : merged) {
+            out.push_back(std::move(e));
+            if (out.size() >= limit) break;
+        }
         return out;
     }
 
