@@ -323,6 +323,14 @@ private:
  */
 class Engine {
 public:
+    explicit Engine(const std::string& db_path, uint32_t node_id, void* /*unused_net*/,
+                    size_t /*unused_threads*/, Settings settings = {})
+        : Engine(db_path, node_id, std::move(settings)) {}
+
+    [[nodiscard]] static std::string format_weight(double w) {
+        return std::string(KeyBuilder::format_weight(w));
+    }
+
     explicit Engine(const std::string& db_path, uint32_t node_id = 1, Settings settings = {})
         : db_path_(db_path),
           resolver_(node_id),
