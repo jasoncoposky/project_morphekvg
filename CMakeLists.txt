@@ -67,6 +67,14 @@ target_link_libraries(morphekvg_engine INTERFACE
     Threads::Threads
 )
 
+option(MORPHEKVG_ENABLE_DENDRON_ACTIVE "Enable optional dendron::ActiveType governance hooks on morphekvg::Engine" OFF)
+if(MORPHEKVG_ENABLE_DENDRON_ACTIVE)
+    target_compile_definitions(morphekvg_engine INTERFACE MORPHEKVG_HAS_DENDRON_ACTIVE=1)
+    if(TARGET dendron_active_lite3)
+        target_link_libraries(morphekvg_engine INTERFACE dendron_active_lite3 dendron_synth)
+    endif()
+endif()
+
 # 4. Tests & Head-to-Head Parity Benchmarks against legacy C++ l3kvg
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKVG_BUILD_TESTS)
     enable_testing()

@@ -2,12 +2,19 @@
 
 #include "morphekvg/adjacency_store.hpp"
 #include "morphekvg/cdc_bus.hpp"
+#include "morphekvg/federation_resolver.hpp"
 #include "morphekvg/morphekvg.hpp"
 #include "morphekvg/mutation_batch.hpp"
 #include "morphekvg/property_index.hpp"
 #include "morphekvg/simd_filter.hpp"
+#include "morphekvg/thread_pool.hpp"
 
 #include <morphekv/store.hpp>
+
+#ifdef MORPHEKVG_HAS_DENDRON_ACTIVE
+#include "dendron/active_lite3.hpp"
+#include "dendron/synth.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -318,6 +325,7 @@ class Engine {
 public:
     explicit Engine(const std::string& db_path, uint32_t node_id = 1, Settings settings = {})
         : db_path_(db_path),
+          resolver_(node_id),
           settings_(std::move(settings)),
           engine_instance_id_(next_engine_instance_id()),
           hlc_(node_id) {
@@ -790,6 +798,318 @@ public:
     // ---- Substrate Accessors ----
     [[nodiscard]] morphekv::Engine* get_store() const noexcept { return store_.get(); }
     [[nodiscard]] PropertyIndex property_index() const noexcept { return PropertyIndex(store_.get()); }
+    [[nodiscard]] FederationResolver& get_resolver() noexcept { return resolver_; }
+    [[nodiscard]] const FederationResolver& get_resolver() const noexcept { return resolver_; }
+    [[nodiscard]] ThreadPool& get_thread_pool() { return *get_thread_pool_ptr(); }
+    [[nodiscard]] std::shared_ptr<ThreadPool> get_thread_pool_ptr() {
+        std::lock_guard<std::mutex> lk(pool_mu_);
+        if (!pool_) {
+            pool_ = std::make_shared<ThreadPool>();
+        }
+        return pool_;
+    }
+
+#ifdef MORPHEKVG_HAS_DENDRON_ACTIVE
+    // ---- Optional Dendron ActiveType Governance ----
+    [[nodiscard]] dendron::ActiveTypeRegistry& active_type_registry() noexcept { return active_types_; }
+    [[nodiscard]] const dendron::ActiveTypeRegistry& active_type_registry() const noexcept { return active_types_; }
+
+    [[nodiscard]] dendron::Result<std::shared_ptr<const dendron::ActiveType>>
+    register_active_type_bundle(
+        morphe::BufferView bundle_view,
+        const dendron::synth::IBundleSealer& sealer,
+        dendron::synth::UnpackOptions opts = {}) {
+        using Ret = dendron::Result<std::shared_ptr<const dendron::ActiveType>>;
+        auto fail = [](dendron::ErrorCode code, std::string msg) {
+            return Ret::failure(dendron::Diagnostic{
+                dendron::Severity::Error, code, std::move(msg), dendron::kInvalidNode, {}});
+        };
+        try {
+            opts.allow_verified_only = false;
+            auto schema = dendron::default_active_schema();
+            auto unpacked = dendron::synth::unpack_verified_bundle(
+                bundle_view, "l3kvg.active_type.v1", schema->fingerprint(), sealer, opts);
+            if (!unpacked.ok()) return Ret::failure(unpacked.diagnostics());
+
+            const auto& view = unpacked.value();
+            if (view.lifecycle.status != dendron::synth::BundleStatus::Approved) {
+                return fail(dendron::ErrorCode::DomainValidationFailed,
+                            "ActiveType bundle must have APPROVED lifecycle status");
+            }
+            if (view.artifact_kind != dendron::synth::ArtifactKind::ActiveTypeSpec) {
+                return fail(dendron::ErrorCode::DomainValidationFailed,
+                            "ActiveType bundle artifact_kind mismatch");
+            }
+            if (view.payload_bytes.empty()) {
+                return fail(dendron::ErrorCode::WireDecodeError,
+                            "ActiveType bundle payload_lite3 is empty");
+            }
+
+            const morphe::Buffer payload_buf =
+                morphe::Buffer::from_view(view.payload_bytes.data(), view.payload_bytes.size());
+            auto compiled_res = dendron::ActiveType::compile_lite3(
+                payload_buf, &active_types_, schema, view.exec_limits.vm_limits);
+            if (!compiled_res.ok()) return Ret::failure(compiled_res.diagnostics());
+
+            auto compiled = std::move(compiled_res.value());
+            if (!compiled) {
+                return fail(dendron::ErrorCode::DomainValidationFailed, "Compiled ActiveType is null");
+            }
+            if (compiled->max_program_bytecode_ops() > view.exec_limits.max_bytecode_ops) {
+                return fail(dendron::ErrorCode::DomainValidationFailed,
+                            "Compiled ActiveType exceeds max_bytecode_ops");
+            }
+
+            std::lock_guard<std::mutex> reg_lock(active_type_reg_mu_);
+            if (auto existing =
+                    active_types_.find_by_name_version(compiled->name(), compiled->version())) {
+                if (existing->type_fingerprint() == compiled->type_fingerprint()) {
+                    return Ret::success(std::move(existing));
+                }
+                return fail(dendron::ErrorCode::DuplicateDefinition,
+                            "ActiveType '" + compiled->qualified_name() +
+                                "' is already registered with a different fingerprint");
+            }
+            if (!active_types_.register_type(compiled)) {
+                return fail(dendron::ErrorCode::DomainValidationFailed,
+                            "Failed to register ActiveType '" + compiled->qualified_name() + "'");
+            }
+            return Ret::success(std::move(compiled));
+        } catch (const std::exception& e) {
+            return fail(dendron::ErrorCode::WireDecodeError, e.what());
+        } catch (...) {
+            return fail(dendron::ErrorCode::WireDecodeError,
+                        "Unknown exception in register_active_type_bundle");
+        }
+    }
+
+    void bind_active_type_prefix(std::string prefix, std::shared_ptr<const dendron::ActiveType> type) {
+        if (prefix.empty() || !type) return;
+        active_types_.register_type(type);
+        std::unique_lock<std::shared_mutex> lock(active_prefix_mu_);
+        bool replaced = false;
+        for (auto& [p, t] : active_prefixes_) {
+            if (p == prefix) {
+                t = std::move(type);
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            active_prefixes_.emplace_back(std::move(prefix), std::move(type));
+            std::sort(active_prefixes_.begin(), active_prefixes_.end(),
+                      [](const auto& a, const auto& b) {
+                          if (a.first.size() != b.first.size()) return a.first.size() > b.first.size();
+                          return a.first < b.first;
+                      });
+        }
+        has_active_prefixes_.store(!active_prefixes_.empty(), std::memory_order_release);
+    }
+
+    bool unbind_active_type_prefix(std::string_view prefix) {
+        if (prefix.empty()) return false;
+        std::unique_lock<std::shared_mutex> lock(active_prefix_mu_);
+        auto it = std::find_if(active_prefixes_.begin(), active_prefixes_.end(),
+                               [&](const auto& entry) { return entry.first == prefix; });
+        if (it == active_prefixes_.end()) return false;
+        active_prefixes_.erase(it);
+        has_active_prefixes_.store(!active_prefixes_.empty(), std::memory_order_release);
+        return true;
+    }
+
+    [[nodiscard]] std::shared_ptr<const dendron::ActiveType> resolve_active_type(
+        std::string_view key,
+        morphe::BufferView payload = {}) const {
+        if (has_active_prefixes_.load(std::memory_order_acquire)) {
+            std::shared_lock<std::shared_mutex> lock(active_prefix_mu_);
+            for (const auto& [prefix, type] : active_prefixes_) {
+                if (key.starts_with(prefix)) return type;
+            }
+        }
+        if (!payload.empty()) {
+            return active_types_.resolve_from_buffer(payload);
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] dendron::ActiveValidationResult put_active(
+        std::string_view key,
+        morphe::BufferView payload,
+        std::shared_ptr<const dendron::ActiveType> explicit_type = nullptr,
+        uint32_t principal_id = INTERNAL_UID,
+        morphe::BufferView ctx = {}) {
+        if (!store_ || key.empty()) {
+            return dendron::ActiveValidationResult{
+                false, dendron::ErrorCode::DomainValidationFailed, {},
+                "key is empty or store is unavailable"};
+        }
+        if (principal_id != INTERNAL_UID && principal_id != ADMIN_UID) {
+            const auto perm = store_->credentials().check_permission(principal_id, key);
+            if (!(perm & morphekv::Permission::WRITE) && !(perm & morphekv::Permission::ADMIN)) {
+                return dendron::ActiveValidationResult{
+                    false, dendron::ErrorCode::DomainValidationFailed, {},
+                    "Unauthorized: Access Denied for key " + std::string(key)};
+            }
+        }
+
+        const auto node_id = parse_node_key_id(key);
+        const size_t stripe = key_rmw_stripe(key, node_id, node_rmw_locks_.size());
+        std::lock_guard<std::mutex> lock(node_rmw_locks_[stripe]);
+
+        auto bound_type = resolve_active_type(key);
+        auto type = explicit_type ? explicit_type : resolve_active_type(key, payload);
+        if (!type) {
+            return dendron::ActiveValidationResult{
+                false, dendron::ErrorCode::UnknownOp, {}, "no ActiveType resolved for key"};
+        }
+
+        dendron::EvalFrame frame;
+        auto vr = type->validate(payload, frame, ctx);
+        if (!vr.ok) return vr;
+
+        try {
+            auto existing_blob = store_->get_blob(key, INTERNAL_UID);
+            if (existing_blob) {
+                auto bv = existing_blob->view();
+                if (bv.size() < sizeof(morphe::PackedNodeLayout)) {
+                    return dendron::ActiveValidationResult{
+                        false, dendron::ErrorCode::WireDecodeError, {},
+                        "Existing stored blob is malformed or truncated"};
+                }
+                morphe::BufferView old_view(bv.data(), bv.size());
+                if (!bound_type) {
+                    if (auto stored_type = active_types_.resolve_from_buffer(old_view)) {
+                        const bool name_diff = (type->name() != stored_type->name());
+                        const bool same_ver_fp_diff =
+                            (type->version() == stored_type->version() &&
+                             type->type_fingerprint() != stored_type->type_fingerprint());
+                        if (name_diff || same_ver_fp_diff) {
+                            return dendron::ActiveValidationResult{
+                                false, dendron::ErrorCode::TypeMismatch, {},
+                                "Cannot override existing ActiveType '" +
+                                    stored_type->qualified_name() + "' with '" +
+                                    type->qualified_name() + "'"};
+                        }
+                    }
+                }
+                morphe::Buffer migrated_buf;
+                morphe::BufferView cur_old_view;
+                auto mig_res = maybe_migrate_old_view(
+                    *type, active_types_, old_view, migrated_buf, frame, ctx, cur_old_view);
+                if (!mig_res.ok) return mig_res;
+                auto gr = type->can_transition(cur_old_view, payload, frame, ctx);
+                if (!gr.ok) return gr;
+            }
+
+            std::string key_str(key.data(), key.size());
+            std::string payload_str(reinterpret_cast<const char*>(payload.data()), payload.size());
+            store_->put(std::move(key_str), std::move(payload_str), principal_id);
+        } catch (const std::exception& e) {
+            return dendron::ActiveValidationResult{
+                false, dendron::ErrorCode::DomainValidationFailed, {}, e.what()};
+        }
+
+        if (node_id.has_value()) invalidate_node_cache(*node_id);
+        emit_kv_cdc(GraphCdcOp::KV_PUT, key,
+                    std::string_view(reinterpret_cast<const char*>(payload.data()), payload.size()));
+        return dendron::ActiveValidationResult{true, dendron::ErrorCode::Ok, {}, {}};
+    }
+
+    [[nodiscard]] dendron::ActiveValidationResult invoke_active_method(
+        std::string_view key,
+        std::string_view method_name,
+        morphe::Buffer& out,
+        std::shared_ptr<const dendron::ActiveType> explicit_type = nullptr,
+        uint32_t principal_id = INTERNAL_UID,
+        morphe::BufferView ctx = {}) {
+        if (!store_ || key.empty()) {
+            out.clear();
+            return dendron::ActiveValidationResult{
+                false, dendron::ErrorCode::DomainValidationFailed,
+                std::string(method_name), "key is empty or store is unavailable"};
+        }
+        if (principal_id != INTERNAL_UID && principal_id != ADMIN_UID) {
+            const auto perm = store_->credentials().check_permission(principal_id, key);
+            const bool can_read = (perm & morphekv::Permission::READ) || (perm & morphekv::Permission::ADMIN);
+            const bool can_write = (perm & morphekv::Permission::WRITE) || (perm & morphekv::Permission::ADMIN);
+            if (!can_read || !can_write) {
+                out.clear();
+                return dendron::ActiveValidationResult{
+                    false, dendron::ErrorCode::DomainValidationFailed,
+                    std::string(method_name), "Unauthorized: Access Denied for key " + std::string(key)};
+            }
+        }
+
+        const auto node_id = parse_node_key_id(key);
+        const size_t stripe = key_rmw_stripe(key, node_id, node_rmw_locks_.size());
+        std::lock_guard<std::mutex> lock(node_rmw_locks_[stripe]);
+
+        try {
+            auto existing_blob = store_->get_blob(key, principal_id);
+            if (!existing_blob || existing_blob->view().size() < sizeof(morphe::PackedNodeLayout)) {
+                out.clear();
+                return dendron::ActiveValidationResult{
+                    false, dendron::ErrorCode::DomainValidationFailed,
+                    std::string(method_name), "key not found"};
+            }
+            auto bv = existing_blob->view();
+            morphe::BufferView raw_view(bv.data(), bv.size());
+            auto bound_type = resolve_active_type(key);
+            auto type = explicit_type ? explicit_type : resolve_active_type(key, raw_view);
+            if (!type) {
+                out.clear();
+                return dendron::ActiveValidationResult{
+                    false, dendron::ErrorCode::UnknownOp,
+                    std::string(method_name), "no ActiveType resolved for key"};
+            }
+            if (!bound_type && explicit_type) {
+                if (auto stored_type = active_types_.resolve_from_buffer(raw_view)) {
+                    const bool name_diff = (type->name() != stored_type->name());
+                    const bool same_ver_fp_diff =
+                        (type->version() == stored_type->version() &&
+                         type->type_fingerprint() != stored_type->type_fingerprint());
+                    if (name_diff || same_ver_fp_diff) {
+                        out.clear();
+                        return dendron::ActiveValidationResult{
+                            false, dendron::ErrorCode::TypeMismatch,
+                            std::string(method_name),
+                            "Cannot override existing ActiveType '" +
+                                stored_type->qualified_name() + "' with '" +
+                                type->qualified_name() + "'"};
+                    }
+                }
+            }
+
+            dendron::EvalFrame frame;
+            morphe::Buffer migrated_buf;
+            morphe::BufferView cur_view;
+            auto mig_res = maybe_migrate_old_view(
+                *type, active_types_, raw_view, migrated_buf, frame, ctx, cur_view);
+            if (!mig_res.ok) {
+                out.clear();
+                return mig_res;
+            }
+            auto mr = type->invoke_method(cur_view, method_name, out, frame, ctx);
+            if (!mr.ok) {
+                out.clear();
+                return mr;
+            }
+
+            std::string key_str(key.data(), key.size());
+            std::string out_str(reinterpret_cast<const char*>(out.data()), out.size());
+            store_->put(std::move(key_str), std::move(out_str), principal_id);
+            if (node_id.has_value()) invalidate_node_cache(*node_id);
+            emit_kv_cdc(GraphCdcOp::KV_PUT, key,
+                        std::string_view(reinterpret_cast<const char*>(out.data()), out.size()));
+            return mr;
+        } catch (const std::exception& e) {
+            out.clear();
+            return dendron::ActiveValidationResult{
+                false, dendron::ErrorCode::DomainValidationFailed,
+                std::string(method_name), e.what()};
+        }
+    }
+#endif
     [[nodiscard]] AdjacencyStore& get_adjacency_store() noexcept { return adjacency_store_; }
     [[nodiscard]] const AdjacencyStore& get_adjacency_store() const noexcept { return adjacency_store_; }
     [[nodiscard]] LabelRegistry& get_label_registry() noexcept { return label_registry_; }
@@ -912,8 +1232,84 @@ private:
         edge_wal_ = std::make_unique<BinaryEdgeWAL>(path);
     }
 
+#ifdef MORPHEKVG_HAS_DENDRON_ACTIVE
+    static std::optional<uint64_t> parse_node_key_id(std::string_view key) noexcept {
+        if (key.size() > 4 && key.starts_with("n:{") && key.back() == '}') {
+            uint64_t nid = 0;
+            const std::string_view hex = key.substr(3, key.size() - 4);
+            auto [ptr, ec] = std::from_chars(hex.data(), hex.data() + hex.size(), nid, 16);
+            if (ec == std::errc{} && ptr == hex.data() + hex.size()) return nid;
+        }
+        return std::nullopt;
+    }
+
+    static size_t key_rmw_stripe(std::string_view key, std::optional<uint64_t> node_id, size_t num_stripes) noexcept {
+        if (node_id.has_value()) return static_cast<size_t>(*node_id & (num_stripes - 1));
+        return std::hash<std::string_view>{}(key) & (num_stripes - 1);
+    }
+
+    static dendron::ActiveValidationResult maybe_migrate_old_view(
+        const dendron::ActiveType& target_type,
+        const dendron::ActiveTypeRegistry& registry,
+        morphe::BufferView old_view,
+        morphe::Buffer& migrated_buf,
+        dendron::EvalFrame& frame,
+        morphe::BufferView ctx,
+        morphe::BufferView& out_view) {
+        out_view = old_view;
+        static constexpr morphe::HashedKey kHkType("__type");
+        static constexpr morphe::HashedKey kHkFp("__fp");
+        std::string old_ver;
+        try {
+            if (auto fp_opt = old_view.try_get_i64(0, kHkFp); fp_opt.has_value()) {
+                const uint64_t fp = static_cast<uint64_t>(*fp_opt);
+                if (fp == target_type.type_fingerprint()) {
+                    return dendron::ActiveValidationResult{true, dendron::ErrorCode::Ok, {}, {}};
+                }
+                if (auto fp_type = registry.find_by_fingerprint(fp)) {
+                    if (fp_type->name() == target_type.name() && fp_type->version() != target_type.version()) {
+                        old_ver = fp_type->version();
+                    }
+                }
+            }
+            if (old_ver.empty()) {
+                if (auto type_tag = old_view.try_get_str(0, kHkType); type_tag.has_value()) {
+                    const size_t at = type_tag->find('@');
+                    if (at != std::string_view::npos && at > 0 && at + 1 < type_tag->size()) {
+                        const std::string_view tag_name = type_tag->substr(0, at);
+                        const std::string_view tag_ver = type_tag->substr(at + 1);
+                        if (tag_name == target_type.name() && tag_ver != target_type.version()) {
+                            old_ver.assign(tag_ver.data(), tag_ver.size());
+                        }
+                    }
+                }
+            }
+        } catch (...) {
+            return dendron::ActiveValidationResult{
+                false, dendron::ErrorCode::WireDecodeError, {},
+                "Failed to inspect stored object type tags"};
+        }
+        if (old_ver.empty()) {
+            return dendron::ActiveValidationResult{true, dendron::ErrorCode::Ok, {}, {}};
+        }
+        auto mig_res = target_type.migrate(old_view, old_ver, migrated_buf, frame, ctx);
+        if (!mig_res.ok) return mig_res;
+        out_view = migrated_buf.view();
+        return dendron::ActiveValidationResult{true, dendron::ErrorCode::Ok, {}, {}};
+    }
+
+    dendron::ActiveTypeRegistry active_types_;
+    std::mutex active_type_reg_mu_;
+    mutable std::shared_mutex active_prefix_mu_;
+    std::vector<std::pair<std::string, std::shared_ptr<const dendron::ActiveType>>> active_prefixes_;
+    std::atomic<bool> has_active_prefixes_{false};
+#endif
+
     std::string db_path_;
     std::string dict_path_;
+    FederationResolver resolver_;
+    std::mutex pool_mu_;
+    std::shared_ptr<ThreadPool> pool_;
     LabelRegistry label_registry_;
     AdjacencyStore adjacency_store_;
     std::unique_ptr<BinaryEdgeWAL> edge_wal_;

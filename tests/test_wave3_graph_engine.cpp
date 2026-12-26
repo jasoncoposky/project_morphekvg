@@ -176,3 +176,28 @@ TEST(MorpheKVGWave3, GraphCdcBusTopicsAndLiveZmqPubSub) {
 
     std::filesystem::remove_all(dir);
 }
+
+TEST(MorpheKVGWave3, ThreadPoolAndResolverAccessors) {
+    const std::string dir = "/tmp/test_morphekvg_wave3_pool_resolver";
+    std::filesystem::remove_all(dir);
+    {
+        Engine engine(dir, 7);
+        EXPECT_EQ(engine.get_resolver().get_local_cluster_id(), 0u);
+        engine.get_resolver().register_local_cluster("zoneA", 3);
+        EXPECT_EQ(engine.get_resolver().get_local_cluster_id(), 3u);
+
+        auto& pool = engine.get_thread_pool();
+        EXPECT_GE(pool.size(), 1u);
+        auto fut = pool.enqueue([](int a, int b) { return a + b; }, 19, 23);
+        EXPECT_EQ(fut.get(), 42);
+
+        std::atomic<int> sum{0};
+        pool.parallel_for(0, 100, [&](size_t b, size_t e) {
+            int local = 0;
+            for (size_t i = b; i < e; ++i) local += static_cast<int>(i);
+            sum.fetch_add(local, std::memory_order_relaxed);
+        });
+        EXPECT_EQ(sum.load(), 4950);
+    }
+    std::filesystem::remove_all(dir);
+}
