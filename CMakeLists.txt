@@ -75,7 +75,21 @@ if(MORPHEKVG_ENABLE_DENDRON_ACTIVE)
     endif()
 endif()
 
-# 4. Tests & Head-to-Head Parity Benchmarks against legacy C++ l3kvg
+# 4. Standalone CDC Relay Tool (morphe_cdc_relay)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/server/cdc_relay.cpp")
+    add_executable(morphe_cdc_relay
+        src/server/cdc_relay.cpp
+    )
+    target_include_directories(morphe_cdc_relay PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+    )
+    target_link_libraries(morphe_cdc_relay PRIVATE morphekvg::engine Threads::Threads)
+    if(NOT MSVC)
+        target_compile_options(morphe_cdc_relay PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:-O3>)
+    endif()
+endif()
+
+# 5. Tests & Head-to-Head Parity Benchmarks against legacy C++ l3kvg
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKVG_BUILD_TESTS)
     enable_testing()
 
