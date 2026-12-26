@@ -7,10 +7,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
-// Generated Z3-verified Telos C-ABI header for MorpheKVG
-// Scoped inside morphekvg::abi so telos_slice_u8/telos_mut_slice_u8 do not
-// collide with morphekv_telos.h when both Telos workspaces are composed in one TU.
+// Generated Z3-verified Telos C-ABI header for MorpheKVG.
 namespace morphekvg::telos_abi {
+using ::telos_slice_u8;
+using ::telos_mut_slice_u8;
 #include "morphekvg_telos.h"
 } // namespace morphekvg::telos_abi
 
