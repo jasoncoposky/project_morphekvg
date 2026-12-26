@@ -41,9 +41,9 @@ All **4 waves** (14 Z3-verified Telos modules, ~1,978 LOC of formal Telos IR + C
 
 Measured across 3 interleaved Release (`-O3 -march=native`) trials with bit-for-bit identical workload checksums (`1703489213`) and Merkle roots (`3752428316`):
 
-- **End-to-End Composite Workload Speedup**: **1.33x faster** (`218.50 ms` Legacy C++ → **`164.55 ms`** Pure-Telos)
-- **3-Layer Equal-Weighted Geometric Mean**: **1.33x** (`Morphe 0.66x` · `MorpheKV 1.66x` · `MorpheKVG 2.16x`)
-- **All 39 Parity Benchmarks Geometric Mean**: **1.46x** (with **4,723 / 4,723 Z3 VCs** formally proved)
+- **End-to-End Composite Workload Speedup**: **1.43x faster** (`227.43 ms` Legacy C++ → **`159.26 ms`** Pure-Telos)
+- **3-Layer Equal-Weighted Geometric Mean**: **1.45x** (`Morphe 0.82x` · `MorpheKV 1.69x` · `MorpheKVG 2.17x`)
+- **All 39 Parity Benchmarks Geometric Mean**: **1.55x** (with **4,644 / 4,644 Z3 VCs** formally proved across 39 Telos modules)
 
 ## Building & Testing
 
