@@ -156,6 +156,16 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKVG_BUILD_TESTS)
     endif()
     add_test(NAME test_morphekvg_wave4 COMMAND test_morphekvg_wave4)
 
+    if(TARGET morphe_cdc_relay)
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if(Python3_Interpreter_FOUND)
+            add_test(
+                NAME test_morphekvg_cdc_relay
+                COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cdc_relay.py" $<TARGET_FILE:morphe_cdc_relay>
+            )
+        endif()
+    endif()
+
     add_executable(bench_morphekvg_wave4_parity
         benchmarks/bench_wave4_parity.cpp
     )

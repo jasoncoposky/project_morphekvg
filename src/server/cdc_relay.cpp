@@ -79,6 +79,40 @@ std::string decode_morphe_envelope_to_json(uint64_t relay_id,
                                            size_t len,
                                            std::string& op_out) {
     using namespace lite3cpp::literals;
+    // Direct UTF-8 JSON envelope pass-through (used by pure-Telos live CDC publisher).
+    // Binary Morphe objects always begin with type tag 0x06/0x07, never '{' (0x7b).
+    // Parse and re-serialize through Morphe JSON to reject malformed/truncated payloads,
+    // prevent SSE frame injection (\r/\n), handle empty {}, and overwrite relay_id/topic.
+    if (len >= 2 && data[0] == '{') {
+        try {
+            lite3cpp::Buffer jbuf = lite3cpp::lite3_json::from_json_string(
+                std::string_view(reinterpret_cast<const char*>(data), len));
+            if (jbuf.size() >= sizeof(lite3cpp::PackedNodeLayout) && jbuf.data()[0] == 0x06) {
+                auto raw_op = jbuf.try_get_str(0, "op"_hk).value_or("kv_put");
+                std::string safe_op;
+                safe_op.reserve(32);
+                for (unsigned char c : raw_op) {
+                    if (safe_op.size() < 32 &&
+                        ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                         (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')) {
+                        safe_op.push_back(static_cast<char>(c));
+                    }
+                }
+                op_out = safe_op.empty() ? "kv_put" : safe_op;
+                jbuf.set_i64(0, "relay_id"_hk, static_cast<int64_t>(relay_id));
+                jbuf.set_str(0, "topic"_hk, topic);
+                jbuf.set_str(0, "op"_hk, op_out);
+                std::string compact = lite3cpp::lite3_json::to_json_string(jbuf, 0);
+                if (!compact.empty() && compact.find('\n') == std::string::npos &&
+                    compact.find('\r') == std::string::npos) {
+                    return compact;
+                }
+            }
+        } catch (...) {}
+        op_out = "raw";
+        return "{\"relay_id\":" + std::to_string(relay_id) +
+               ",\"topic\":\"" + json_escape(topic) + "\",\"op\":\"raw\"}";
+    }
     if (len < sizeof(lite3cpp::PackedNodeLayout)) {
         op_out = "raw";
         return "{\"relay_id\":" + std::to_string(relay_id) +
