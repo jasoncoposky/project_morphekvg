@@ -20,6 +20,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -487,14 +488,19 @@ public:
         if (!store_) {
             throw std::runtime_error("Engine::atomic_incr: store is unavailable");
         }
+        if (key.empty()) {
+            throw std::invalid_argument("Engine::atomic_incr: key must not be empty");
+        }
         if (principal_id != INTERNAL_UID && principal_id != ADMIN_UID) {
             const auto perm = store_->credentials().check_permission(principal_id, key);
-            if (!(perm & morphekv::Permission::WRITE) && !(perm & morphekv::Permission::ADMIN)) {
+            const bool can_read = (perm & morphekv::Permission::READ) || (perm & morphekv::Permission::ADMIN);
+            const bool can_write = (perm & morphekv::Permission::WRITE) || (perm & morphekv::Permission::ADMIN);
+            if (!can_read || !can_write) {
                 throw std::runtime_error("Unauthorized: Access Denied for key " + std::string(key));
             }
         }
 
-        const uint64_t hash = XXH3_64bits(key.empty() ? "" : key.data(), key.size());
+        const uint64_t hash = XXH3_64bits(key.data(), key.size());
         const size_t stripe = static_cast<size_t>(hash) & (atomic_incr_locks_.size() - 1);
         std::lock_guard<std::mutex> lock(atomic_incr_locks_[stripe]);
 
@@ -555,12 +561,20 @@ public:
 
     [[nodiscard]] std::vector<std::pair<uint64_t, float>> get_out_neighbors_weighted(
         uint64_t src, std::string_view label, double min_weight = -999999.0) const {
+        if (std::isnan(min_weight)) return {};
         uint16_t lid = 0;
         if (!label.empty()) {
             lid = label_registry_.lookup(label);
             if (lid == 0) return {};
         }
-        const float min_w = static_cast<float>(min_weight);
+        float min_w = -std::numeric_limits<float>::infinity();
+        if (std::isinf(min_weight)) {
+            min_w = (min_weight > 0.0) ? std::numeric_limits<float>::infinity()
+                                       : -std::numeric_limits<float>::infinity();
+        } else {
+            const double max_f = static_cast<double>(std::numeric_limits<float>::max());
+            min_w = static_cast<float>(std::clamp(min_weight, -max_f, max_f));
+        }
         std::vector<std::pair<uint64_t, float>> out;
         adjacency_store_.for_each_outgoing_edge(src, [&](const PackedEdge& pe) {
             if (pe.is_active() && (lid == 0 || pe.label_id == lid) && pe.weight >= min_w) {

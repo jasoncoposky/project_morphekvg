@@ -92,6 +92,29 @@ TEST(MorpheKVGEngineQueryExt, AtomicIncrConcurrentAndPersistent) {
         EXPECT_EQ(eng.atomic_incr("seq:edge_min", -1), std::numeric_limits<int64_t>::min());
         EXPECT_THROW((void)eng.atomic_incr("seq:edge_min", -1), std::overflow_error);
 
+        // Empty key rejection
+        EXPECT_THROW((void)eng.atomic_incr("", 1), std::invalid_argument);
+
+        // ACL enforcement: non-privileged principal needs BOTH READ and WRITE (or ADMIN)
+        constexpr uint32_t kWriteOnlyUid = 1001;
+        constexpr uint32_t kReadOnlyUid = 1002;
+        constexpr uint32_t kReadWriteUid = 1003;
+        auto& creds = eng.get_store()->credentials();
+        creds.register_user(kWriteOnlyUid, "writer", "pub-w");
+        creds.set_acl(kWriteOnlyUid, "seq:acl:", morphekv::Permission::WRITE);
+        creds.register_user(kReadOnlyUid, "reader", "pub-r");
+        creds.set_acl(kReadOnlyUid, "seq:acl:", morphekv::Permission::READ);
+        creds.register_user(kReadWriteUid, "rw", "pub-rw");
+        creds.set_acl(kReadWriteUid, "seq:acl:",
+                      static_cast<morphekv::Permission>(
+                          static_cast<uint8_t>(morphekv::Permission::READ) |
+                          static_cast<uint8_t>(morphekv::Permission::WRITE)));
+
+        EXPECT_THROW((void)eng.atomic_incr("seq:acl:cnt", 1, kWriteOnlyUid), std::runtime_error);
+        EXPECT_THROW((void)eng.atomic_incr("seq:acl:cnt", 1, kReadOnlyUid), std::runtime_error);
+        EXPECT_EQ(eng.atomic_incr("seq:acl:cnt", 5, kReadWriteUid), 5);
+        EXPECT_EQ(eng.atomic_incr("seq:acl:cnt", 2, kReadWriteUid), 7);
+
         eng.flush();
     }
 
@@ -162,6 +185,11 @@ TEST(MorpheKVGEngineQueryExt, RawHelpersAndWeightedNeighbors) {
         // Outgoing wildcard label
         auto out_wild = eng.get_out_neighbors_weighted(1, "", 0.5);
         EXPECT_EQ(out_wild.size(), 3u); // 11, 12, 13
+
+        // Extreme min_weight clamping (finite beyond float range & NaN)
+        EXPECT_EQ(eng.get_out_neighbors_weighted(1, "LINKS", -1e300).size(), 3u);
+        EXPECT_TRUE(eng.get_out_neighbors_weighted(1, "LINKS", 1e300).empty());
+        EXPECT_TRUE(eng.get_out_neighbors_weighted(1, "LINKS", std::numeric_limits<double>::quiet_NaN()).empty());
 
         // Incoming filtered by label
         auto in_links = eng.get_in_neighbors_weighted(11, "LINKS");
@@ -390,6 +418,68 @@ TEST(MorpheKVGEngineQueryExt, FlatRowExecutionAndResumePlan) {
             EXPECT_EQ(bv.arr_try_get_str(*r1, 0), "edge");
             EXPECT_EQ(bv.arr_try_get_str(*r1, 1), "20");
         }
+
+        // Case D: dir="in" traversal + distinct=true + unaligned BufferView sub-slice + principal_id forwarding
+        {
+            morphe::Buffer plan;
+            plan.init_object();
+            plan.set_str(0, "root_alias"_hk, "t");
+            const size_t steps = plan.set_arr(0, "steps"_hk);
+            const size_t st0 = plan.arr_append_obj(steps);
+            plan.set_str(st0, "dir"_hk, "in");
+            plan.set_str(st0, "label"_hk, "TAGGED");
+            plan.set_str(st0, "as"_hk, "item");
+
+            const size_t projs = plan.set_arr(0, "projections"_hk);
+            const size_t p0 = plan.arr_append_obj(projs);
+            plan.set_str(p0, "alias"_hk, "item");
+            plan.set_str(p0, "prop"_hk, "tier");
+
+            const size_t sorts = plan.set_arr(0, "sorts"_hk);
+            const size_t s0 = plan.arr_append_obj(sorts);
+            plan.set_str(s0, "alias"_hk, "item");
+            plan.set_str(s0, "prop"_hk, "tier");
+            plan.set_bool(s0, "asc"_hk, true);
+
+            plan.set_bool(0, "distinct"_hk, true);
+
+            // Place plan at a 1-byte misaligned offset to test alignment-safe root validation
+            std::vector<uint8_t> unaligned(plan.size() + 3, 0xAA);
+            std::memcpy(unaligned.data() + 1, plan.data(), plan.size());
+            morphe::BufferView unaligned_view(unaligned.data() + 1, plan.size());
+
+            morphe::Buffer out;
+            ASSERT_TRUE(Query::resume(eng, {50u}, unaligned_view, out, INTERNAL_UID));
+            const auto bv = out.view();
+            auto rows_ofs = bv.try_get_arr(0, "rows"_hk);
+            ASSERT_TRUE(rows_ofs.has_value());
+            // Nodes pointing to 50: 1(gold), 2(silver), 4(bronze), 5(gold) -> distinct tiers sorted: bronze, gold, silver
+            ASSERT_EQ(bv.arr_size(*rows_ofs), 3u);
+            EXPECT_EQ(bv.arr_try_get_str(*bv.arr_try_get_arr(*rows_ofs, 0), 0), "bronze");
+            EXPECT_EQ(bv.arr_try_get_str(*bv.arr_try_get_arr(*rows_ofs, 1), 0), "gold");
+            EXPECT_EQ(bv.arr_try_get_str(*bv.arr_try_get_arr(*rows_ofs, 2), 0), "silver");
+
+            // Principal with no READ ACL on node keys sees 0 rows when forwarded through resume
+            constexpr uint32_t kNoAccessUid = 2001;
+            eng.get_store()->credentials().register_user(kNoAccessUid, "nobody", "pub-n");
+            morphe::Buffer denied_out;
+            ASSERT_TRUE(Query::resume(eng, {50u}, unaligned_view, denied_out, kNoAccessUid));
+            auto denied_rows = denied_out.view().try_get_arr(0, "rows"_hk);
+            ASSERT_TRUE(denied_rows.has_value());
+            EXPECT_EQ(denied_out.view().arr_size(*denied_rows), 0u);
+        }
+
+        // Case E: execute_to_flat_buffer restores flat_rows_ flag
+        {
+            Query q(&eng);
+            q.match_id(1, "item").return_("item", "name");
+            morphe::Buffer flat_out;
+            q.execute_to_flat_buffer(flat_out);
+            auto rows = q.execute();
+            ASSERT_EQ(rows.size(), 1u);
+            EXPECT_EQ(rows[0].projected_names, (std::vector<std::string>{"item.name"}));
+            EXPECT_EQ(rows[0].fields["item.name"], "item_a");
+        }
     }
 
     std::filesystem::remove_all(dir);
@@ -525,7 +615,31 @@ TEST(MorpheKVGEngineQueryExt, PropertyIndexFrontierQuery) {
             EXPECT_EQ(bv.arr_try_get_str(*bv.arr_try_get_arr(*rows_ofs, 1), 0), "medium");
         }
 
-        // 5. Empty match from property query does NOT fall back to full node scan
+        // 5. Oversized prop_query.limit (INT64_MAX) clamped safely against prefix_scan_limit
+        {
+            morphe::Buffer plan;
+            plan.init_object();
+            plan.set_str(0, "root_alias"_hk, "n");
+            const size_t pq_ofs = plan.set_obj(0, "prop_query"_hk);
+            plan.set_str(pq_ofs, "scope"_hk, "scopeA");
+            plan.set_str(pq_ofs, "attr"_hk, "quota");
+            plan.set_i64(pq_ofs, "op"_hk, static_cast<int64_t>(PropertyOp::Contains));
+            plan.set_str(pq_ofs, "val"_hk, "0");
+            plan.set_i64(pq_ofs, "limit"_hk, std::numeric_limits<int64_t>::max());
+
+            const size_t projs = plan.set_arr(0, "projections"_hk);
+            const size_t p0 = plan.arr_append_obj(projs);
+            plan.set_str(p0, "alias"_hk, "n");
+            plan.set_str(p0, "prop"_hk, "name");
+
+            morphe::Buffer out;
+            ASSERT_TRUE(Query::resume(eng, {}, plan.view(), out));
+            auto rows_ofs = out.view().try_get_arr(0, "rows"_hk);
+            ASSERT_TRUE(rows_ofs.has_value());
+            EXPECT_EQ(out.view().arr_size(*rows_ofs), 3u);
+        }
+
+        // 6. Empty match from property query does NOT fall back to full node scan
         {
             PropertyQuery pq;
             pq.attr = "quota";
@@ -704,6 +818,73 @@ TEST(MorpheKVGEngineQueryExt, ResumeRejectsMalformedPlan) {
             deep.set_str(cur, "group"_hk, "and");
             deep.set_arr(cur, "items"_hk);
             EXPECT_FALSE(Query::resume(eng, {}, deep.view(), out));
+        }
+
+        // 7. Non-finite (NaN / +Inf / -Inf) numeric bounds in prop_query and steps.min_weight rejected
+        const double bad_nums[] = {
+            std::numeric_limits<double>::quiet_NaN(),
+            std::numeric_limits<double>::infinity(),
+            -std::numeric_limits<double>::infinity(),
+        };
+        for (double bad_v : bad_nums) {
+            {
+                morphe::Buffer plan;
+                plan.init_object();
+                const size_t pq = plan.set_obj(0, "prop_query"_hk);
+                plan.set_str(pq, "scope"_hk, "s");
+                plan.set_str(pq, "attr"_hk, "a");
+                plan.set_i64(pq, "op"_hk, static_cast<int64_t>(PropertyOp::Between));
+                plan.set_f64(pq, "num_min"_hk, bad_v);
+                plan.set_f64(pq, "num_max"_hk, 100.0);
+                EXPECT_FALSE(Query::resume(eng, {}, plan.view(), out));
+            }
+            {
+                morphe::Buffer plan;
+                plan.init_object();
+                const size_t pq = plan.set_obj(0, "prop_query"_hk);
+                plan.set_str(pq, "scope"_hk, "s");
+                plan.set_str(pq, "attr"_hk, "a");
+                plan.set_i64(pq, "op"_hk, static_cast<int64_t>(PropertyOp::Between));
+                plan.set_f64(pq, "num_min"_hk, 0.0);
+                plan.set_f64(pq, "num_max"_hk, bad_v);
+                EXPECT_FALSE(Query::resume(eng, {}, plan.view(), out));
+            }
+            {
+                morphe::Buffer plan;
+                plan.init_object();
+                const size_t steps = plan.set_arr(0, "steps"_hk);
+                const size_t st0 = plan.arr_append_obj(steps);
+                plan.set_str(st0, "dir"_hk, "out");
+                plan.set_str(st0, "label"_hk, "L");
+                plan.set_str(st0, "as"_hk, "b");
+                plan.set_f64(st0, "min_weight"_hk, bad_v);
+                EXPECT_FALSE(Query::resume(eng, {}, plan.view(), out));
+            }
+        }
+
+        // 8. Cumulative string byte-copy budget blocks DAG-aliased string amplification
+        {
+            morphe::Buffer plan;
+            plan.init_object();
+            const size_t projs_ofs = plan.set_arr(0, "projections"_hk);
+            const std::string big_prop(1024, 'p');
+            const size_t p0 = plan.arr_append_obj(projs_ofs);
+            plan.set_str(p0, "alias"_hk, "a");
+            plan.set_str(p0, "prop"_hk, big_prop);
+            const size_t p1 = plan.arr_append_obj(projs_ofs);
+            plan.set_str(p1, "alias"_hk, "a");
+            plan.set_str(p1, "prop"_hk, "x");
+            const size_t p2 = plan.arr_append_obj(projs_ofs);
+            plan.set_str(p2, "alias"_hk, "a");
+            plan.set_str(p2, "prop"_hk, "y");
+
+            std::vector<uint8_t> raw(plan.data(), plan.data() + plan.size());
+            ASSERT_LT(raw.size(), 3u * big_prop.size());
+            auto* arr_node = reinterpret_cast<morphe::PackedNodeLayout*>(raw.data() + projs_ofs);
+            // Alias elements 1 and 2 to element 0 so cumulative copied string bytes exceed raw.size()
+            arr_node->kv_ofs[1] = arr_node->kv_ofs[0];
+            arr_node->kv_ofs[2] = arr_node->kv_ofs[0];
+            EXPECT_FALSE(Query::resume(eng, {}, morphe::BufferView(raw.data(), raw.size()), out));
         }
     }
 

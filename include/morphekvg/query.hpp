@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -427,6 +429,11 @@ public:
 
     void execute_to_flat_buffer(morphe::Buffer& out) {
         using namespace morphe::literals;
+        struct FlatRowsGuard {
+            bool& flag;
+            bool prev;
+            ~FlatRowsGuard() { flag = prev; }
+        } guard{flat_rows_, flat_rows_};
         flat_rows_ = true;
         auto rows = execute();
         out.clear();
@@ -443,14 +450,16 @@ public:
     [[nodiscard]] static bool resume(Engine& engine,
                                      const std::vector<uint64_t>& starting_nodes,
                                      morphe::BufferView plan,
-                                     morphe::Buffer& out) {
+                                     morphe::Buffer& out,
+                                     uint32_t principal_id = INTERNAL_UID) {
         using namespace morphe::literals;
         out.clear();
         if (plan.empty() || plan.data() == nullptr || plan.size() < morphe::config::node_size) {
             return false;
         }
-        const auto* root_packed = reinterpret_cast<const morphe::PackedNodeLayout*>(plan.data());
-        const morphe::NodeView root_nv(root_packed);
+        morphe::PackedNodeLayout root_packed{};
+        std::memcpy(&root_packed, plan.data(), sizeof(root_packed));
+        const morphe::NodeView root_nv(&root_packed);
         if (root_nv.type() != morphe::Type::Object ||
             root_nv.key_count() > morphe::config::node_key_count ||
             root_nv.size() > plan.size()) {
@@ -465,8 +474,15 @@ public:
                 decoded_objs += count;
                 return true;
             };
+            size_t decoded_bytes = 0;
+            auto claim_bytes = [&](size_t n) noexcept -> bool {
+                if (n > plan.size() || n > plan.size() - decoded_bytes) return false;
+                decoded_bytes += n;
+                return true;
+            };
 
             Query q(&engine);
+            q.set_principal_id(principal_id);
 
             // 1. root_alias (default "a")
             std::string_view root_alias = "a";
@@ -474,8 +490,8 @@ public:
             if (!read_opt_str(plan, 0, "root_alias"_hk, root_alias, present)) {
                 return false;
             }
-            if (present && root_alias.empty()) {
-                return false;
+            if (present) {
+                if (root_alias.empty() || !claim_bytes(root_alias.size())) return false;
             }
             q.match(root_alias);
             if (!starting_nodes.empty()) {
@@ -488,6 +504,7 @@ public:
                 return false;
             }
             if (present && !idx_prefix.empty()) {
+                if (!claim_bytes(idx_prefix.size())) return false;
                 q.start_index_prefix(std::string(idx_prefix));
             }
 
@@ -509,13 +526,19 @@ public:
                     op_v < 0 || op_v > static_cast<int64_t>(PropertyOp::UnitEq)) {
                     return false;
                 }
+                if (!claim_bytes(scope_sv.size()) || !claim_bytes(attr_sv.size())) {
+                    return false;
+                }
                 PropertyQuery pq{};
                 pq.attr.assign(attr_sv.data(), attr_sv.size());
                 pq.op = static_cast<PropertyOp>(op_v);
 
                 std::string_view val_sv;
                 if (!read_opt_str(plan, pq_ofs, "val"_hk, val_sv, present)) return false;
-                if (present) pq.val.assign(val_sv.data(), val_sv.size());
+                if (present) {
+                    if (!claim_bytes(val_sv.size())) return false;
+                    pq.val.assign(val_sv.data(), val_sv.size());
+                }
 
                 double num_v = 0.0;
                 if (!read_opt_number(plan, pq_ofs, "num_min"_hk, num_v, present)) return false;
@@ -529,12 +552,15 @@ public:
                 if (!read_opt_bool(plan, pq_ofs, "max_inclusive"_hk, b_v, present)) return false;
                 if (present) pq.max_inclusive = b_v;
 
-                size_t pq_limit = 100000;
+                const size_t max_scan_limit = std::min<size_t>(
+                    engine.get_settings().prefix_scan_limit,
+                    std::numeric_limits<size_t>::max() / 4);
+                size_t pq_limit = std::min<size_t>(100000, max_scan_limit);
                 int64_t lim_v = 0;
                 if (!read_opt_i64(plan, pq_ofs, "limit"_hk, lim_v, present)) return false;
                 if (present) {
                     if (lim_v < 0) return false;
-                    pq_limit = static_cast<size_t>(lim_v);
+                    pq_limit = std::min<size_t>(static_cast<size_t>(lim_v), max_scan_limit);
                 }
                 q.start_property_query(std::string(scope_sv), std::move(pq), pq_limit);
             }
@@ -567,6 +593,10 @@ public:
                     if (!read_opt_str(plan, *st_ofs, "from"_hk, from_sv, from_p)) {
                         return false;
                     }
+                    if (!claim_bytes(lbl_sv.size()) || !claim_bytes(as_sv.size()) ||
+                        (from_p && !claim_bytes(from_sv.size()))) {
+                        return false;
+                    }
                     double min_w = -999999.0;
                     bool mw_p = false;
                     if (!read_opt_number(plan, *st_ofs, "min_weight"_hk, min_w, mw_p)) {
@@ -591,7 +621,7 @@ public:
                 return false;
             }
             if (present) {
-                if (!decode_filter_group(plan, filters_ofs, q.root_filters_, 0, claim_objs)) {
+                if (!decode_filter_group(plan, filters_ofs, q.root_filters_, 0, claim_objs, claim_bytes)) {
                     return false;
                 }
             }
@@ -613,6 +643,9 @@ public:
                     bool pr_p = false;
                     if (!read_opt_str(plan, *p_ofs, "alias"_hk, alias_sv, a_p) || !a_p || alias_sv.empty() ||
                         !read_opt_str(plan, *p_ofs, "prop"_hk, prop_sv, pr_p) || !pr_p || prop_sv.empty()) {
+                        return false;
+                    }
+                    if (!claim_bytes(alias_sv.size()) || !claim_bytes(prop_sv.size())) {
                         return false;
                     }
                     AggOp agg = AggOp::None;
@@ -653,6 +686,9 @@ public:
                         !read_opt_str(plan, *s_ofs, "prop"_hk, prop_sv, pr_p) || !pr_p || prop_sv.empty()) {
                         return false;
                     }
+                    if (!claim_bytes(alias_sv.size()) || !claim_bytes(prop_sv.size())) {
+                        return false;
+                    }
                     bool asc = true;
                     bool asc_p = false;
                     if (!read_opt_bool(plan, *s_ofs, "asc"_hk, asc, asc_p)) {
@@ -679,6 +715,9 @@ public:
                     bool pr_p = false;
                     if (!read_opt_str(plan, *g_ofs, "alias"_hk, alias_sv, a_p) || !a_p || alias_sv.empty() ||
                         !read_opt_str(plan, *g_ofs, "prop"_hk, prop_sv, pr_p) || !pr_p || prop_sv.empty()) {
+                        return false;
+                    }
+                    if (!claim_bytes(alias_sv.size()) || !claim_bytes(prop_sv.size())) {
                         return false;
                     }
                     q.group_by(alias_sv, prop_sv);
@@ -904,7 +943,7 @@ private:
         if (ty == morphe::Type::Invalid) { present = false; return true; }
         if (ty == morphe::Type::Float64) {
             auto v = bv.try_get_f64(ofs, hk);
-            if (!v) return false;
+            if (!v || !std::isfinite(*v)) return false;
             out = *v;
             present = true;
             return true;
@@ -955,12 +994,13 @@ private:
         return true;
     }
 
-    template <typename ClaimFn>
+    template <typename ClaimObjFn, typename ClaimByteFn>
     static bool decode_filter_group(morphe::BufferView plan,
                                     size_t group_ofs,
                                     FilterGroup& out_group,
                                     int depth,
-                                    ClaimFn& claim_objs) {
+                                    ClaimObjFn& claim_objs,
+                                    ClaimByteFn& claim_bytes) {
         using namespace morphe::literals;
         if (depth > kMaxFilterDepth) return false;
 
@@ -995,7 +1035,7 @@ private:
             const bool has_items = (plan.get_type_noexcept(*item_ofs, "items"_hk) != morphe::Type::Invalid);
             if (has_group || has_items) {
                 auto sub = std::make_shared<FilterGroup>();
-                if (!decode_filter_group(plan, *item_ofs, *sub, depth + 1, claim_objs)) {
+                if (!decode_filter_group(plan, *item_ofs, *sub, depth + 1, claim_objs, claim_bytes)) {
                     return false;
                 }
                 out_group.nodes.push_back(FilterNode{std::move(sub), logic});
@@ -1012,6 +1052,9 @@ private:
                     !read_opt_str(plan, *item_ofs, "key"_hk, key_sv, k_p) || !k_p || key_sv.empty() ||
                     !read_opt_i64(plan, *item_ofs, "op"_hk, op_v, op_p) || !op_p || op_v < 0 || op_v > 7 ||
                     !read_opt_str(plan, *item_ofs, "val"_hk, val_sv, v_p) || !v_p) {
+                    return false;
+                }
+                if (!claim_bytes(alias_sv.size()) || !claim_bytes(key_sv.size()) || !claim_bytes(val_sv.size())) {
                     return false;
                 }
                 out_group.nodes.push_back(FilterNode{
@@ -1103,8 +1146,12 @@ private:
             return out;
         }
         if (start_prop_query_.has_value()) {
+            const size_t max_scan_limit = std::min<size_t>(
+                engine_->get_settings().prefix_scan_limit,
+                std::numeric_limits<size_t>::max() / 4);
+            const size_t eff_limit = std::min(start_prop_query_->limit, max_scan_limit);
             auto entities = engine_->property_index().query(
-                start_prop_query_->scope, start_prop_query_->query, start_prop_query_->limit);
+                start_prop_query_->scope, start_prop_query_->query, eff_limit);
             std::vector<uint64_t> out;
             out.reserve(entities.size());
             for (const auto& ent : entities) {
