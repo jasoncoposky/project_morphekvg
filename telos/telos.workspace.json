@@ -62,6 +62,10 @@
     {
       "name": "morphekvg_federation_resolver",
       "path": "modules/morphekvg_federation_resolver.telos"
+    },
+    {
+      "name": "morphekvg_rpc",
+      "path": "modules/morphekvg_rpc.telos"
     }
   ],
   "schema_version": 1,

@@ -156,6 +156,15 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKVG_BUILD_TESTS)
     endif()
     add_test(NAME test_morphekvg_wave4 COMMAND test_morphekvg_wave4)
 
+    add_executable(test_morphekvg_rpc
+        tests/test_rpc_protocol.cpp
+    )
+    target_link_libraries(test_morphekvg_rpc PRIVATE morphekvg::engine gtest_main)
+    if(NOT MSVC)
+        target_compile_options(test_morphekvg_rpc PRIVATE -O3 -march=native -Wall -Wextra)
+    endif()
+    add_test(NAME test_morphekvg_rpc COMMAND test_morphekvg_rpc)
+
     if(TARGET morphe_cdc_relay)
         find_package(Python3 COMPONENTS Interpreter QUIET)
         if(Python3_Interpreter_FOUND)

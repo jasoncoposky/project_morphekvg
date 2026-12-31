@@ -1,0 +1,250 @@
+(module "morphekvg_rpc"
+  (ir_version 10)
+
+  ;; Z3-verified 24-byte little-endian binary RPC wire frame codec.
+  ;; Layout:
+  ;;   [0..3]   magic       (u32 LE) = 0x4D4B5647 ("MKVG" = 1296782919)
+  ;;   [4..5]   version     (u16 LE) = 1
+  ;;   [6]      opcode      (u8)     = one of 14 ASCII opcodes
+  ;;   [7]      flags       (u8)     = request flags or response RpcStatus
+  ;;   [8..11]  cluster_id  (u32 LE)
+  ;;   [12..15] payload_len (u32 LE) <= 67108864 (64 MiB)
+  ;;   [16..23] req_id      (u64 LE)
+
+  ;; Validate one of the 14 RPC ASCII opcodes:
+  ;; '+'(43), 'B'(66), 'D'(68), 'G'(71), 'H'(72), 'I'(73), 'K'(75),
+  ;; 'M'(77), 'N'(78), 'P'(80), 'Q'(81), 'R'(82), 'S'(83), 'X'(88).
+  (fn "fn:is_valid_opcode" (name "morphekvg_rpc_is_valid_opcode") (export_c true) (vis public)
+    (params (op u8))
+    (ret bool)
+    (effects pure)
+    (body
+      (let c u32 (cast u32 (var op)))
+      (ret (or (eq (var c) (u32 72))
+           (or (eq (var c) (u32 71))
+           (or (eq (var c) (u32 80))
+           (or (eq (var c) (u32 68))
+           (or (eq (var c) (u32 66))
+           (or (eq (var c) (u32 78))
+           (or (eq (var c) (u32 73))
+           (or (eq (var c) (u32 75))
+           (or (eq (var c) (u32 83))
+           (or (eq (var c) (u32 88))
+           (or (eq (var c) (u32 43))
+           (or (eq (var c) (u32 77))
+           (or (eq (var c) (u32 82))
+               (eq (var c) (u32 81))))))))))))))))))
+
+  ;; Validate payload_len <= max_len && frame_len >= 24 && frame_len == 24 + (i64)payload_len.
+  (fn "fn:validate_bounds" (name "morphekvg_rpc_validate_bounds") (export_c true) (vis public)
+    (params (payload_len u32) (max_len u32) (frame_len i64))
+    (ret bool)
+    (effects pure)
+    (body
+      (let expected i64 (add (i64 24) (cast i64 (var payload_len))))
+      (ret (and (lte (var payload_len) (var max_len))
+           (and (gte (var frame_len) (i64 24))
+                (eq (var frame_len) (var expected)))))))
+
+  ;; Encode 24-byte LE RPC header into dst[0..24). Returns 24 on success or -1 on error.
+  (fn "fn:encode_header" (name "morphekvg_rpc_encode_header") (export_c true) (vis public)
+    (params (opcode u8) (flags u8) (cluster_id u32) (payload_len u32) (req_id u64) (dst (mut_slice u8)))
+    (ret i64)
+    (effects write_mem)
+    (ensures (or (eq (var result) (i64 -1)) (eq (var result) (i64 24))))
+    (body
+      (if (not (call "fn:is_valid_opcode" (var opcode)))
+        (then (ret (i64 -1)))
+        (else))
+      (if (gt (var payload_len) (u32 67108864))
+        (then (ret (i64 -1)))
+        (else))
+      (if (lt (slice_len (var dst)) (i64 24))
+        (then (ret (i64 -1)))
+        (else))
+      (slice_store_u32_le dst (i64 0) (u32 1296782919))
+      (slice_store_u16_le dst (i64 4) (u32 1))
+      (slice_set dst (i64 6) (var opcode))
+      (slice_set dst (i64 7) (var flags))
+      (slice_store_u32_le dst (i64 8) (var cluster_id))
+      (slice_store_u32_le dst (i64 12) (var payload_len))
+      (slice_store_u64_le dst (i64 16) (var req_id))
+      (ret (i64 24))))
+
+  ;; Decode and validate full frame header from src into out5[0..5):
+  ;;   out5[0]=opcode, out5[1]=flags, out5[2]=cluster_id, out5[3]=payload_len, out5[4]=req_id.
+  ;; Returns 24 on success or -1 on invalid frame.
+  (fn "fn:decode_header" (name "morphekvg_rpc_decode_header") (export_c true) (vis public)
+    (params (src (slice u8)) (out5 (mut_slice u64)))
+    (ret i64)
+    (effects read_mem write_mem)
+    (ensures (or (eq (var result) (i64 -1)) (eq (var result) (i64 24))))
+    (body
+      (let slen i64 (slice_len (var src)))
+      (if (or (lt (var slen) (i64 24)) (lt (slice_len (var out5)) (i64 5)))
+        (then (ret (i64 -1)))
+        (else))
+      (let magic u32 (slice_load_u32_le (var src) (i64 0)))
+      (if (neq (var magic) (u32 1296782919))
+        (then (ret (i64 -1)))
+        (else))
+      (let ver u32 (cast u32 (slice_load_u16_le (var src) (i64 4))))
+      (if (neq (var ver) (u32 1))
+        (then (ret (i64 -1)))
+        (else))
+      (let opcode u8 (slice_index (var src) (i64 6)))
+      (if (not (call "fn:is_valid_opcode" (var opcode)))
+        (then (ret (i64 -1)))
+        (else))
+      (let flags u8 (slice_index (var src) (i64 7)))
+      (let cluster_id u32 (slice_load_u32_le (var src) (i64 8)))
+      (let payload_len u32 (slice_load_u32_le (var src) (i64 12)))
+      (if (not (call "fn:validate_bounds" (var payload_len) (u32 67108864) (var slen)))
+        (then (ret (i64 -1)))
+        (else))
+      (let req_id u64 (slice_load_u64_le (var src) (i64 16)))
+      (slice_set out5 (i64 0) (cast u64 (var opcode)))
+      (slice_set out5 (i64 1) (cast u64 (var flags)))
+      (slice_set out5 (i64 2) (cast u64 (var cluster_id)))
+      (slice_set out5 (i64 3) (cast u64 (var payload_len)))
+      (slice_set out5 (i64 4) (var req_id))
+      (ret (i64 24))))
+
+  ;; Internal test harness functions (not exported to C ABI)
+  (fn "fn:test_roundtrip" (name "morphekvg_rpc_test_roundtrip") (export_c false) (vis public)
+    (params)
+    (ret bool)
+    (effects read_mem write_mem)
+    (body
+      (let frame (stack_buf u8 28) (stack_buf_zero u8 28))
+      (let out5 (stack_buf u64 5) (stack_buf_zero u64 5))
+      (let enc i64 (call "fn:encode_header" (cast u8 (u32 71)) (cast u8 (u32 3)) (u32 42) (u32 4) (u64 9876543210) (buf_as_mut_slice frame)))
+      (if (neq (var enc) (i64 24))
+        (then (ret (bool false)))
+        (else))
+      (let dec i64 (call "fn:decode_header" (buf_as_slice frame) (buf_as_mut_slice out5)))
+      (if (neq (var dec) (i64 24))
+        (then (ret (bool false)))
+        (else))
+      (let o (slice u64) (buf_as_slice out5))
+      (ret (and (eq (slice_index (var o) (i64 0)) (u64 71))
+           (and (eq (slice_index (var o) (i64 1)) (u64 3))
+           (and (eq (slice_index (var o) (i64 2)) (u64 42))
+           (and (eq (slice_index (var o) (i64 3)) (u64 4))
+                (eq (slice_index (var o) (i64 4)) (u64 9876543210)))))))))
+
+  (fn "fn:test_bad_magic" (name "morphekvg_rpc_test_bad_magic") (export_c false) (vis public)
+    (params)
+    (ret i64)
+    (effects read_mem write_mem)
+    (body
+      (let frame (stack_buf u8 24) (stack_buf_zero u8 24))
+      (let out5 (stack_buf u64 5) (stack_buf_zero u64 5))
+      (let _enc i64 (call "fn:encode_header" (cast u8 (u32 72)) (cast u8 (u32 0)) (u32 1) (u32 0) (u64 7) (buf_as_mut_slice frame)))
+      (slice_store_u32_le frame (i64 0) (u32 3735928559))
+      (ret (call "fn:decode_header" (buf_as_slice frame) (buf_as_mut_slice out5)))))
+
+  (fn "fn:test_bad_opcode" (name "morphekvg_rpc_test_bad_opcode") (export_c false) (vis public)
+    (params)
+    (ret bool)
+    (effects read_mem write_mem)
+    (body
+      (let frame (stack_buf u8 24) (stack_buf_zero u8 24))
+      (let out5 (stack_buf u64 5) (stack_buf_zero u64 5))
+      (let enc_bad i64 (call "fn:encode_header" (cast u8 (u32 90)) (cast u8 (u32 0)) (u32 1) (u32 0) (u64 1) (buf_as_mut_slice frame)))
+      (let _enc_ok i64 (call "fn:encode_header" (cast u8 (u32 72)) (cast u8 (u32 0)) (u32 1) (u32 0) (u64 1) (buf_as_mut_slice frame)))
+      (slice_store_u16_le frame (i64 6) (u32 90))
+      (let dec_bad i64 (call "fn:decode_header" (buf_as_slice frame) (buf_as_mut_slice out5)))
+      (ret (and (eq (var enc_bad) (i64 -1)) (eq (var dec_bad) (i64 -1))))))
+
+  (fn "fn:test_bad_version" (name "morphekvg_rpc_test_bad_version") (export_c false) (vis public)
+    (params)
+    (ret i64)
+    (effects read_mem write_mem)
+    (body
+      (let frame (stack_buf u8 24) (stack_buf_zero u8 24))
+      (let out5 (stack_buf u64 5) (stack_buf_zero u64 5))
+      (let _enc i64 (call "fn:encode_header" (cast u8 (u32 72)) (cast u8 (u32 0)) (u32 1) (u32 0) (u64 7) (buf_as_mut_slice frame)))
+      (slice_store_u16_le frame (i64 4) (u32 2))
+      (ret (call "fn:decode_header" (buf_as_slice frame) (buf_as_mut_slice out5)))))
+
+  (fn "fn:test_truncated" (name "morphekvg_rpc_test_truncated") (export_c false) (vis public)
+    (params)
+    (ret bool)
+    (effects read_mem write_mem)
+    (body
+      (let short_buf (stack_buf u8 23) (stack_buf_zero u8 23))
+      (let hdr_only (stack_buf u8 24) (stack_buf_zero u8 24))
+      (let out5 (stack_buf u64 5) (stack_buf_zero u64 5))
+      (let enc_short i64 (call "fn:encode_header" (cast u8 (u32 72)) (cast u8 (u32 0)) (u32 1) (u32 0) (u64 1) (buf_as_mut_slice short_buf)))
+      (let dec_short i64 (call "fn:decode_header" (buf_as_slice short_buf) (buf_as_mut_slice out5)))
+      (let enc_trunc i64 (call "fn:encode_header" (cast u8 (u32 71)) (cast u8 (u32 0)) (u32 1) (u32 10) (u64 2) (buf_as_mut_slice hdr_only)))
+      (let dec_trunc i64 (call "fn:decode_header" (buf_as_slice hdr_only) (buf_as_mut_slice out5)))
+      (ret (and (eq (var enc_short) (i64 -1))
+           (and (eq (var dec_short) (i64 -1))
+           (and (eq (var enc_trunc) (i64 24))
+                (eq (var dec_trunc) (i64 -1))))))))
+
+  (fn "fn:test_oversized" (name "morphekvg_rpc_test_oversized") (export_c false) (vis public)
+    (params)
+    (ret bool)
+    (effects read_mem write_mem)
+    (body
+      (let frame (stack_buf u8 24) (stack_buf_zero u8 24))
+      (let out5 (stack_buf u64 5) (stack_buf_zero u64 5))
+      (let enc_big i64 (call "fn:encode_header" (cast u8 (u32 80)) (cast u8 (u32 0)) (u32 1) (u32 67108865) (u64 9) (buf_as_mut_slice frame)))
+      (let _enc_ok i64 (call "fn:encode_header" (cast u8 (u32 80)) (cast u8 (u32 0)) (u32 1) (u32 0) (u64 9) (buf_as_mut_slice frame)))
+      (slice_store_u32_le frame (i64 12) (u32 67108865))
+      (let dec_big i64 (call "fn:decode_header" (buf_as_slice frame) (buf_as_mut_slice out5)))
+      (ret (and (eq (var enc_big) (i64 -1)) (eq (var dec_big) (i64 -1))))))
+
+  (test "test:rpc_valid_opcode_plus"
+    (target "fn:is_valid_opcode")
+    (args (cast u8 (u32 43)))
+    (expect (bool true)))
+
+  (test "test:rpc_invalid_opcode_zero"
+    (target "fn:is_valid_opcode")
+    (args (cast u8 (u32 0)))
+    (expect (bool false)))
+
+  (test "test:rpc_bounds_valid"
+    (target "fn:validate_bounds")
+    (args (u32 100) (u32 67108864) (i64 124))
+    (expect (bool true)))
+
+  (test "test:rpc_bounds_oversized"
+    (target "fn:validate_bounds")
+    (args (u32 67108865) (u32 67108864) (i64 67108889))
+    (expect (bool false)))
+
+  (test "test:rpc_encode_decode_roundtrip"
+    (target "fn:test_roundtrip")
+    (args)
+    (expect (bool true)))
+
+  (test "test:rpc_decode_bad_magic"
+    (target "fn:test_bad_magic")
+    (args)
+    (expect (i64 -1)))
+
+  (test "test:rpc_decode_bad_version"
+    (target "fn:test_bad_version")
+    (args)
+    (expect (i64 -1)))
+
+  (test "test:rpc_reject_bad_opcode"
+    (target "fn:test_bad_opcode")
+    (args)
+    (expect (bool true)))
+
+  (test "test:rpc_reject_truncated"
+    (target "fn:test_truncated")
+    (args)
+    (expect (bool true)))
+
+  (test "test:rpc_reject_oversized"
+    (target "fn:test_oversized")
+    (args)
+    (expect (bool true)))
+)
