@@ -1,7 +1,6 @@
 #include "morphekvg/engine.hpp"
 #include "morphekvg/rpc_server.hpp"
 
-#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <csignal>

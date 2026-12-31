@@ -177,6 +177,8 @@ struct ServerProcessGuard {
         int pipefd[2]{-1, -1};
         if (::pipe(pipefd) != 0) return false;
 
+        const std::string cid_str = std::to_string(cluster_id);
+
         pid_t child = ::fork();
         if (child < 0) {
             ::close(pipefd[0]);
@@ -188,7 +190,6 @@ struct ServerProcessGuard {
             ::dup2(pipefd[1], STDOUT_FILENO);
             ::close(pipefd[1]);
 
-            std::string cid_str = std::to_string(cluster_id);
             char* const args[] = {
                 const_cast<char*>(bin_path.c_str()),
                 const_cast<char*>("--db"),
@@ -637,14 +638,14 @@ TEST(MorpheKVGServerClient, ForkSafetyResetAfterFork) {
     ASSERT_TRUE(proc.start(MORPHEKVG_SERVER_BIN, dir.path, 1))
         << "Failed to start standalone morphekvg_server binary";
 
-    RemoteClient client;
-    client.add_peer(1, proc.endpoint);
-    client.set_timeout_ms(5000);
+    auto client = std::make_unique<RemoteClient>();
+    client->add_peer(1, proc.endpoint);
+    client->set_timeout_ms(5000);
 
     constexpr uint64_t kForkVid = 4242;
-    ASSERT_TRUE(client.health(1));
-    ASSERT_TRUE(client.put_node(1, kForkVid, R"({"origin":"parent","val":123})"));
-    ASSERT_EQ(client.atomic_incr(1, "seq:fork", 1), 1);
+    ASSERT_TRUE(client->health(1));
+    ASSERT_TRUE(client->put_node(1, kForkVid, R"({"origin":"parent","val":123})"));
+    ASSERT_EQ(client->atomic_incr(1, "seq:fork", 1), 1);
 
     // Flush stdout/stderr before fork to avoid duplicate test output
     std::fflush(nullptr);
@@ -653,19 +654,19 @@ TEST(MorpheKVGServerClient, ForkSafetyResetAfterFork) {
     ASSERT_GE(child, 0);
 
     if (child == 0) {
-        client.reset_after_fork();
-        if (!client.health(1)) {
+        client->reset_after_fork();
+        if (!client->health(1)) {
             ::_exit(10);
         }
         try {
-            const int64_t v = client.atomic_incr(1, "seq:fork", 1);
+            const int64_t v = client->atomic_incr(1, "seq:fork", 1);
             if (v != 2) {
                 ::_exit(11);
             }
         } catch (...) {
             ::_exit(12);
         }
-        auto payload = client.get_node_payload(1, kForkVid);
+        auto payload = client->get_node_payload(1, kForkVid);
         if (!payload.has_value()) {
             ::_exit(13);
         }
@@ -673,6 +674,27 @@ TEST(MorpheKVGServerClient, ForkSafetyResetAfterFork) {
             payload->view().try_get_i64(0, "val"_hk) != 123) {
             ::_exit(14);
         }
+
+        // Exercise post-fork RPC on a child worker thread that joins cleanly
+        int worker_err = 0;
+        std::thread worker([&]() {
+            try {
+                const int64_t wv = client->atomic_incr(1, "seq:fork", 1);
+                if (wv != 3) {
+                    worker_err = 15;
+                }
+            } catch (...) {
+                worker_err = 16;
+            }
+        });
+        worker.join();
+        if (worker_err != 0) {
+            ::_exit(worker_err);
+        }
+
+        // Explicitly destroy RemoteClient in the child: must cleanly close new child
+        // sockets/context without hanging on pre-fork abandoned handles
+        client.reset();
         ::_exit(0);
     }
 
@@ -686,9 +708,10 @@ TEST(MorpheKVGServerClient, ForkSafetyResetAfterFork) {
     EXPECT_EQ(WEXITSTATUS(status), 0);
 
     // Parent continues using its pre-fork RemoteClient cleanly
-    EXPECT_TRUE(client.health(1));
-    EXPECT_EQ(client.atomic_incr(1, "seq:fork", 1), 3);
+    EXPECT_TRUE(client->health(1));
+    EXPECT_EQ(client->atomic_incr(1, "seq:fork", 1), 4);
 
+    client.reset();
     const int srv_exit = proc.stop_and_wait();
     EXPECT_EQ(srv_exit, 0);
 #endif
@@ -774,6 +797,23 @@ TEST(MorpheKVGServerClient, MalformedFrameRejectedWithoutCrashingServer) {
             RpcHeader{RpcOpcode::ExecBatch, 0, 1, 0, 101},
             std::string_view(reinterpret_cast<const char*>(raw.data()), raw.size()));
         send_raw_and_expect_status(frame, RpcStatus::InvalidFrame);
+    }
+
+    // 5b. Crafted ExecBatch with int64->uint32 op truncation bypass: op = (1LL << 32)
+    {
+        morphe::Buffer bad_batch;
+        bad_batch.init_object();
+        const size_t m_ofs = bad_batch.set_arr(0, "m"_hk);
+        const size_t item = bad_batch.arr_append_obj(m_ofs);
+        bad_batch.set_i64(item, "op"_hk, static_cast<int64_t>(1ULL << 32));
+        bad_batch.set_str(item, "k"_hk, "bypass_key");
+        bad_batch.set_str(item, "v"_hk, "bypass_val");
+
+        const std::string frame = encode_rpc_frame(
+            RpcHeader{RpcOpcode::ExecBatch, 0, 1, 0, 105},
+            std::string_view(reinterpret_cast<const char*>(bad_batch.data()), bad_batch.size()));
+        send_raw_and_expect_status(frame, RpcStatus::InvalidFrame);
+        EXPECT_FALSE(engine.get_raw_key("bypass_key").has_value());
     }
 
     // 6. OutNeighbors with NaN min_weight

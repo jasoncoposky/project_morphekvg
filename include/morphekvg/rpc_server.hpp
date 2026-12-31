@@ -42,6 +42,8 @@ struct RpcServerConfig {
     uint32_t cluster_id = 1;
     size_t worker_threads = 4;
     int poll_timeout_ms = 25;
+    size_t max_in_flight_requests = 1024;
+    size_t max_in_flight_bytes = 256u * 1024u * 1024u;
 };
 
 namespace rpc_server_detail {
@@ -118,6 +120,15 @@ inline bool validate_mutation_batch(const morphe::Buffer& buf) noexcept {
     if (count > max_objs) {
         return false;
     }
+    size_t decoded_bytes = 0;
+    auto check_opt_str_budget = [&](size_t ofs, const morphe::HashedKey& hk) noexcept -> bool {
+        const morphe::Type ty = bv.get_type_noexcept(ofs, hk);
+        if (ty == morphe::Type::Invalid) return true;
+        if (ty != morphe::Type::String) return false;
+        const auto sv = bv.try_get_str(ofs, hk);
+        if (!sv) return false;
+        return rpc_detail::consume_byte_budget(decoded_bytes, buf.size(), sv->size());
+    };
     for (uint32_t i = 0; i < count; ++i) {
         const auto item_ofs = bv.arr_try_get_obj(*arr_ofs, i);
         if (!item_ofs) {
@@ -125,7 +136,14 @@ inline bool validate_mutation_batch(const morphe::Buffer& buf) noexcept {
         }
         const auto op_v = bv.try_get_i64(*item_ofs, "op"_hk);
         if (!op_v || *op_v < 0 ||
+            *op_v > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
             !telos_abi::morphekvg_batch_is_valid_op(static_cast<uint32_t>(*op_v))) {
+            return false;
+        }
+        if (!check_opt_str_budget(*item_ofs, "k"_hk) ||
+            !check_opt_str_budget(*item_ofs, "v"_hk) ||
+            !check_opt_str_budget(*item_ofs, "l"_hk) ||
+            !check_opt_str_budget(*item_ofs, "lbl"_hk)) {
             return false;
         }
         const auto op = static_cast<MutationOp>(*op_v);
@@ -191,6 +209,12 @@ public:
         if (cfg_.poll_timeout_ms <= 0) {
             cfg_.poll_timeout_ms = 25;
         }
+        if (cfg_.max_in_flight_requests == 0) {
+            cfg_.max_in_flight_requests = 1024;
+        }
+        if (cfg_.max_in_flight_bytes == 0) {
+            cfg_.max_in_flight_bytes = 256u * 1024u * 1024u;
+        }
     }
 
     ~MorphekvgRpcServer() { stop(); }
@@ -214,17 +238,10 @@ public:
 
         stop_requested_.store(false, std::memory_order_release);
         wake_pending_.store(false, std::memory_order_release);
-        workers_ = std::make_unique<ThreadPool>(cfg_.worker_threads);
+        in_flight_requests_.store(0, std::memory_order_release);
+        in_flight_bytes_.store(0, std::memory_order_release);
 
-        std::promise<std::pair<bool, std::string>> ready_promise;
-        auto ready_future = ready_promise.get_future();
-
-        io_thread_ = std::thread([this, p = std::move(ready_promise)]() mutable {
-            io_loop(p);
-        });
-
-        auto [ok, resolved] = ready_future.get();
-        if (!ok) {
+        auto cleanup_failed_start = [&]() noexcept {
             stop_requested_.store(true, std::memory_order_release);
             wake_io_thread();
             if (io_thread_.joinable()) {
@@ -232,15 +249,34 @@ public:
             }
             workers_.reset();
             close_wake_pipe();
+        };
+
+        try {
+            workers_ = std::make_unique<ThreadPool>(cfg_.worker_threads);
+
+            std::promise<std::pair<bool, std::string>> ready_promise;
+            auto ready_future = ready_promise.get_future();
+
+            io_thread_ = std::thread([this, p = std::move(ready_promise)]() mutable {
+                io_loop(p);
+            });
+
+            auto [ok, resolved] = ready_future.get();
+            if (!ok) {
+                cleanup_failed_start();
+                return false;
+            }
+
+            {
+                std::lock_guard<std::mutex> ep_lk(endpoint_mu_);
+                bound_endpoint_ = std::move(resolved);
+            }
+            running_.store(true, std::memory_order_release);
+            return true;
+        } catch (...) {
+            cleanup_failed_start();
             return false;
         }
-
-        {
-            std::lock_guard<std::mutex> ep_lk(endpoint_mu_);
-            bound_endpoint_ = std::move(resolved);
-        }
-        running_.store(true, std::memory_order_release);
-        return true;
     }
 
     void stop() {
@@ -338,22 +374,38 @@ private:
         }
     }
 
+    [[nodiscard]] bool at_capacity() const noexcept {
+        return in_flight_requests_.load(std::memory_order_acquire) >= cfg_.max_in_flight_requests ||
+               in_flight_bytes_.load(std::memory_order_acquire) >= cfg_.max_in_flight_bytes;
+    }
+
+    static int zmq_send_retry_eintr(void* sock, const void* data, size_t len, int flags) noexcept {
+        for (;;) {
+            const int rc = ::zmq_send(sock, data, len, flags);
+            if (rc < 0 && errno == EINTR) {
+                continue;
+            }
+            return rc;
+        }
+    }
+
     static void send_reply(void* router, const PendingReply& reply) noexcept {
         if (reply.identity.empty() || reply.frame.empty()) {
             return;
         }
-        const int rc1 = ::zmq_send(router, reply.identity.data(), reply.identity.size(),
-                                   ZMQ_SNDMORE | ZMQ_DONTWAIT);
+        const int rc1 = zmq_send_retry_eintr(
+            router, reply.identity.data(), reply.identity.size(), ZMQ_SNDMORE | ZMQ_DONTWAIT);
         if (rc1 < 0) {
             return;
         }
+        // Frame 0 was accepted with ZMQ_SNDMORE; complete remaining frames without abandoning on EINTR.
         if (reply.has_empty_delimiter) {
-            const int rc_del = ::zmq_send(router, "", 0, ZMQ_SNDMORE | ZMQ_DONTWAIT);
+            const int rc_del = zmq_send_retry_eintr(router, "", 0, ZMQ_SNDMORE);
             if (rc_del < 0) {
                 return;
             }
         }
-        (void)::zmq_send(router, reply.frame.data(), reply.frame.size(), ZMQ_DONTWAIT);
+        (void)zmq_send_retry_eintr(router, reply.frame.data(), reply.frame.size(), 0);
     }
 
     void flush_replies(void* router, std::deque<PendingReply>& local_replies) {
@@ -381,13 +433,18 @@ private:
         do {
             zmq_msg_t msg;
             ::zmq_msg_init(&msg);
-            const int rc = ::zmq_msg_recv(&msg, router, first ? ZMQ_DONTWAIT : 0);
+            int rc = -1;
+            do {
+                rc = ::zmq_msg_recv(&msg, router, first ? ZMQ_DONTWAIT : 0);
+            } while (rc < 0 && errno == EINTR);
             if (rc < 0) {
                 ::zmq_msg_close(&msg);
                 return false;
             }
             ++frame_count;
-            if (frames.size() < 4) {
+            const bool should_capture =
+                (frames.size() < 2) || (frames.size() == 2 && frames[1].empty());
+            if (should_capture) {
                 const size_t sz = ::zmq_msg_size(&msg);
                 if (sz > 0) {
                     frames.emplace_back(static_cast<const char*>(::zmq_msg_data(&msg)), sz);
@@ -431,18 +488,47 @@ private:
             return true;
         }
 
-        workers_->enqueue([this,
-                           id = std::move(identity),
-                           delim = has_empty_delimiter,
-                           hdr,
-                           frame_buf = std::move(raw_frame)]() mutable {
-            if (stop_requested_.load(std::memory_order_acquire)) {
-                return;
-            }
-            const std::string_view body(frame_buf.data() + kRpcHeaderSize, hdr.payload_len);
-            std::string reply_frame = dispatch_request(hdr, body);
-            enqueue_reply(PendingReply{std::move(id), delim, std::move(reply_frame)});
-        });
+        const size_t req_bytes = raw_frame.size() + identity.size();
+        in_flight_requests_.fetch_add(1, std::memory_order_acq_rel);
+        in_flight_bytes_.fetch_add(req_bytes, std::memory_order_acq_rel);
+
+        try {
+            workers_->enqueue([this,
+                               id = std::move(identity),
+                               delim = has_empty_delimiter,
+                               hdr,
+                               req_bytes,
+                               frame_buf = std::move(raw_frame)]() mutable {
+                struct InFlightGuard {
+                    MorphekvgRpcServer* self;
+                    size_t bytes;
+                    ~InFlightGuard() {
+                        const size_t prev_reqs =
+                            self->in_flight_requests_.fetch_sub(1, std::memory_order_acq_rel);
+                        const size_t prev_bytes =
+                            self->in_flight_bytes_.fetch_sub(bytes, std::memory_order_acq_rel);
+                        const bool was_full =
+                            (prev_reqs >= self->cfg_.max_in_flight_requests) ||
+                            (prev_bytes >= self->cfg_.max_in_flight_bytes);
+                        if (was_full && !self->at_capacity()) {
+                            if (!self->wake_pending_.exchange(true, std::memory_order_acq_rel)) {
+                                self->wake_io_thread();
+                            }
+                        }
+                    }
+                } guard{this, req_bytes};
+
+                if (stop_requested_.load(std::memory_order_acquire)) {
+                    return;
+                }
+                const std::string_view body(frame_buf.data() + kRpcHeaderSize, hdr.payload_len);
+                std::string reply_frame = dispatch_request(hdr, body);
+                enqueue_reply(PendingReply{std::move(id), delim, std::move(reply_frame)});
+            });
+        } catch (...) {
+            in_flight_requests_.fetch_sub(1, std::memory_order_acq_rel);
+            in_flight_bytes_.fetch_sub(req_bytes, std::memory_order_acq_rel);
+        }
         return true;
     }
 
@@ -490,29 +576,43 @@ private:
         while (!stop_requested_.load(std::memory_order_acquire)) {
             flush_replies(router, local_replies);
 
-            zmq_pollitem_t items[2];
-            items[0].socket = router;
-            items[0].fd = 0;
-            items[0].events = ZMQ_POLLIN;
-            items[0].revents = 0;
+            const bool accept_more = !at_capacity();
+            zmq_pollitem_t items[2]{};
+            int nitems = 0;
+            int router_idx = -1;
+            int wake_idx = 0;
 
-            items[1].socket = nullptr;
-            items[1].fd = wake_pipe_[0];
-            items[1].events = ZMQ_POLLIN;
-            items[1].revents = 0;
+            if (accept_more) {
+                router_idx = 0;
+                wake_idx = 1;
+                items[0].socket = router;
+                items[0].fd = 0;
+                items[0].events = ZMQ_POLLIN;
+                items[1].socket = nullptr;
+                items[1].fd = wake_pipe_[0];
+                items[1].events = ZMQ_POLLIN;
+                nitems = 2;
+            } else {
+                // Exert ZMQ backpressure by polling only the wakeup pipe until capacity frees up
+                wake_idx = 0;
+                items[0].socket = nullptr;
+                items[0].fd = wake_pipe_[0];
+                items[0].events = ZMQ_POLLIN;
+                nitems = 1;
+            }
 
-            const int poll_rc = ::zmq_poll(items, 2, cfg_.poll_timeout_ms);
+            const int poll_rc = ::zmq_poll(items, nitems, cfg_.poll_timeout_ms);
             if (poll_rc < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
 
-            if (items[1].revents & ZMQ_POLLIN) {
+            if (items[wake_idx].revents & ZMQ_POLLIN) {
                 drain_wake_pipe();
             }
 
-            if (items[0].revents & ZMQ_POLLIN) {
-                for (int i = 0; i < 128; ++i) {
+            if (router_idx >= 0 && (items[router_idx].revents & ZMQ_POLLIN)) {
+                for (int i = 0; i < 128 && !at_capacity(); ++i) {
                     if (!recv_and_dispatch_one(router)) {
                         break;
                     }
@@ -776,6 +876,8 @@ private:
                         return make_reply(hdr.opcode, RpcStatus::InvalidFrame, hdr.request_id, "");
                     }
                     const size_t max_lim = engine_.get_settings().prefix_scan_limit;
+                    const size_t max_budget = static_cast<size_t>(kRpcMaxPayloadBytes);
+                    size_t cumulative_bytes = 0;
                     std::vector<GraphReadResult> results;
                     results.reserve(ops.size());
                     for (const auto& op : ops) {
@@ -784,6 +886,11 @@ private:
                             case GraphReadKind::NodePayload: {
                                 auto raw = engine_.get_node_payload_raw(op.node_id);
                                 if (raw) {
+                                    if (!rpc_detail::consume_byte_budget(
+                                            cumulative_bytes, max_budget, raw->size())) {
+                                        return make_reply(hdr.opcode, RpcStatus::BudgetExceeded,
+                                                          hdr.request_id, "");
+                                    }
                                     r.found = true;
                                     r.bytes = std::move(*raw);
                                 }
@@ -796,7 +903,14 @@ private:
                                 }
                                 auto nbrs = engine_.get_out_neighbors_weighted(
                                     op.node_id, op.key_or_label, op.min_weight);
-                                const size_t cap = std::min<size_t>(nbrs.size(), op.limit);
+                                const size_t eff_lim = std::min<size_t>(op.limit, max_lim);
+                                const size_t cap = std::min<size_t>(nbrs.size(), eff_lim);
+                                if (cap > max_budget / sizeof(uint64_t) ||
+                                    !rpc_detail::consume_byte_budget(
+                                        cumulative_bytes, max_budget, cap * sizeof(uint64_t))) {
+                                    return make_reply(hdr.opcode, RpcStatus::BudgetExceeded,
+                                                      hdr.request_id, "");
+                                }
                                 r.neighbors.reserve(cap);
                                 for (size_t i = 0; i < cap; ++i) {
                                     r.neighbors.push_back(nbrs[i].first);
@@ -807,7 +921,14 @@ private:
                             case GraphReadKind::InNeighbors: {
                                 auto nbrs = engine_.get_in_neighbors_weighted(
                                     op.node_id, op.key_or_label);
-                                const size_t cap = std::min<size_t>(nbrs.size(), op.limit);
+                                const size_t eff_lim = std::min<size_t>(op.limit, max_lim);
+                                const size_t cap = std::min<size_t>(nbrs.size(), eff_lim);
+                                if (cap > max_budget / sizeof(uint64_t) ||
+                                    !rpc_detail::consume_byte_budget(
+                                        cumulative_bytes, max_budget, cap * sizeof(uint64_t))) {
+                                    return make_reply(hdr.opcode, RpcStatus::BudgetExceeded,
+                                                      hdr.request_id, "");
+                                }
                                 r.neighbors.reserve(cap);
                                 for (size_t i = 0; i < cap; ++i) {
                                     r.neighbors.push_back(nbrs[i].first);
@@ -818,6 +939,11 @@ private:
                             case GraphReadKind::RawKey: {
                                 auto raw = engine_.get_raw_key(op.key_or_label);
                                 if (raw) {
+                                    if (!rpc_detail::consume_byte_budget(
+                                            cumulative_bytes, max_budget, raw->size())) {
+                                        return make_reply(hdr.opcode, RpcStatus::BudgetExceeded,
+                                                          hdr.request_id, "");
+                                    }
                                     r.found = true;
                                     r.bytes = std::move(*raw);
                                 }
@@ -828,6 +954,13 @@ private:
                                 auto kvs = engine_.scan_kv_prefix(op.key_or_label, "", lim);
                                 r.kv_entries.reserve(kvs.size());
                                 for (auto& [k, vbuf] : kvs) {
+                                    if (!rpc_detail::consume_byte_budget(
+                                            cumulative_bytes, max_budget, k.size()) ||
+                                        !rpc_detail::consume_byte_budget(
+                                            cumulative_bytes, max_budget, vbuf.size())) {
+                                        return make_reply(hdr.opcode, RpcStatus::BudgetExceeded,
+                                                          hdr.request_id, "");
+                                    }
                                     std::string vs =
                                         vbuf.size() == 0
                                             ? std::string{}
@@ -905,6 +1038,8 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> wake_pending_{false};
+    std::atomic<size_t> in_flight_requests_{0};
+    std::atomic<size_t> in_flight_bytes_{0};
     int wake_pipe_[2] = {-1, -1};
 
     mutable std::mutex endpoint_mu_;

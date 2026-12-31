@@ -376,11 +376,11 @@ public:
             return {};
         }
         const uint32_t count = av.view.arr_size(*e_arr);
-        if (count > av.view.size()) {
+        if (count > av.view.size() / 4) {
             return {};
         }
         std::vector<std::string> out;
-        out.reserve(count);
+        out.reserve(std::min<size_t>(count, 4096));
         size_t total_bytes = 0;
         for (uint32_t i = 0; i < count; ++i) {
             const auto b = av.view.arr_try_get_bytes(*e_arr, i);
@@ -517,7 +517,7 @@ private:
         std::shared_ptr<std::atomic<bool>> abandoned;
         std::weak_ptr<ContextHolder> ctx_weak;
         std::mutex mu;
-        bool closed = false;
+        std::atomic<bool> closed{false};
         std::unordered_map<uint32_t, SocketEntry> sockets;
 
         ThreadSockets(uint64_t ep,
@@ -531,10 +531,10 @@ private:
 
         void close_all() noexcept {
             std::lock_guard<std::mutex> lk(mu);
-            if (closed) return;
+            if (closed.load(std::memory_order_acquire)) return;
             if (abandoned && abandoned->load(std::memory_order_acquire)) {
                 sockets.clear();
-                closed = true;
+                closed.store(true, std::memory_order_release);
                 return;
             }
             for (auto& [_, entry] : sockets) {
@@ -546,7 +546,7 @@ private:
                 }
             }
             sockets.clear();
-            closed = true;
+            closed.store(true, std::memory_order_release);
         }
     };
 
@@ -589,6 +589,9 @@ private:
         void shutdown() noexcept {
             if (abandoned && abandoned->load(std::memory_order_acquire)) {
                 // Forked child abandoned pre-fork context: NEVER call zmq_close/zmq_ctx_term!
+                std::lock_guard<std::mutex> lk(mu);
+                shutting_down = true;
+                thread_sockets.clear();
                 zmq_ctx = nullptr;
                 return;
             }
@@ -663,14 +666,15 @@ private:
         auto it = tl_cache.by_client.find(instance_id_);
         if (it != tl_cache.by_client.end() && it->second &&
             it->second->epoch == holder->epoch &&
-            !it->second->closed &&
+            !it->second->closed.load(std::memory_order_acquire) &&
             !it->second->ctx_weak.expired()) {
             return it->second;
         }
 
         // Opportunistically prune expired entries from destroyed RemoteClient instances
         for (auto pit = tl_cache.by_client.begin(); pit != tl_cache.by_client.end();) {
-            if (!pit->second || pit->second->ctx_weak.expired() || pit->second->closed) {
+            if (!pit->second || pit->second->ctx_weak.expired() ||
+                pit->second->closed.load(std::memory_order_acquire)) {
                 pit = tl_cache.by_client.erase(pit);
             } else {
                 ++pit;
@@ -774,7 +778,7 @@ private:
         const int timeout_ms = timeout_ms_.load(std::memory_order_acquire);
         auto ts = get_thread_sockets(holder);
         std::lock_guard<std::mutex> sock_lk(ts->mu);
-        if (ts->closed) {
+        if (ts->closed.load(std::memory_order_acquire)) {
             return false;
         }
 
