@@ -100,7 +100,7 @@ if(MORPHEKVG_ENABLE_DENDRON_ACTIVE)
     endif()
 endif()
 
-# 4. Standalone CDC Relay Tool (morphe_cdc_relay)
+# 4. Standalone CDC Relay Tool (morphe_cdc_relay) & Standalone RPC Server (morphekvg_server)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/server/cdc_relay.cpp")
     add_executable(morphe_cdc_relay
         src/server/cdc_relay.cpp
@@ -111,6 +111,16 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND EXISTS "${CMAKE_CURREN
     target_link_libraries(morphe_cdc_relay PRIVATE morphekvg::engine Threads::Threads)
     if(NOT MSVC)
         target_compile_options(morphe_cdc_relay PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:-O3>)
+    endif()
+endif()
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/server/morphekvg_server_main.cpp")
+    add_executable(morphekvg_server
+        src/server/morphekvg_server_main.cpp
+    )
+    target_link_libraries(morphekvg_server PRIVATE morphekvg::engine Threads::Threads)
+    if(NOT MSVC)
+        target_compile_options(morphekvg_server PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:-O3> -Wall -Wextra)
     endif()
 endif()
 
@@ -209,6 +219,21 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKVG_BUILD_TESTS)
         endif()
         add_test(NAME test_morphekvg_dendron_query COMMAND test_morphekvg_dendron_query)
     endif()
+
+    add_executable(test_morphekvg_server_client
+        tests/test_server_client.cpp
+    )
+    target_link_libraries(test_morphekvg_server_client PRIVATE morphekvg::engine gtest_main)
+    if(TARGET morphekvg_server)
+        add_dependencies(test_morphekvg_server_client morphekvg_server)
+        target_compile_definitions(test_morphekvg_server_client PRIVATE
+            MORPHEKVG_SERVER_BIN="$<TARGET_FILE:morphekvg_server>"
+        )
+    endif()
+    if(NOT MSVC)
+        target_compile_options(test_morphekvg_server_client PRIVATE -O3 -march=native -Wall -Wextra)
+    endif()
+    add_test(NAME test_morphekvg_server_client COMMAND test_morphekvg_server_client)
 
     if(TARGET morphe_cdc_relay)
         find_package(Python3 COMPONENTS Interpreter QUIET)
