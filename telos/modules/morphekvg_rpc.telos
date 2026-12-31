@@ -153,7 +153,7 @@
       (let out5 (stack_buf u64 5) (stack_buf_zero u64 5))
       (let enc_bad i64 (call "fn:encode_header" (cast u8 (u32 90)) (cast u8 (u32 0)) (u32 1) (u32 0) (u64 1) (buf_as_mut_slice frame)))
       (let _enc_ok i64 (call "fn:encode_header" (cast u8 (u32 72)) (cast u8 (u32 0)) (u32 1) (u32 0) (u64 1) (buf_as_mut_slice frame)))
-      (slice_store_u16_le frame (i64 6) (u32 90))
+      (slice_set frame (i64 6) (cast u8 (u32 90)))
       (let dec_bad i64 (call "fn:decode_header" (buf_as_slice frame) (buf_as_mut_slice out5)))
       (ret (and (eq (var enc_bad) (i64 -1)) (eq (var dec_bad) (i64 -1))))))
 

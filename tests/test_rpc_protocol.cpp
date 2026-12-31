@@ -46,6 +46,18 @@ uint16_t read_u16_le_raw(const char* p) {
                                  (static_cast<uint16_t>(u[1]) << 8));
 }
 
+uint64_t read_u64_le_raw(const char* p) {
+    const auto* u = reinterpret_cast<const uint8_t*>(p);
+    return static_cast<uint64_t>(u[0]) |
+           (static_cast<uint64_t>(u[1]) << 8) |
+           (static_cast<uint64_t>(u[2]) << 16) |
+           (static_cast<uint64_t>(u[3]) << 24) |
+           (static_cast<uint64_t>(u[4]) << 32) |
+           (static_cast<uint64_t>(u[5]) << 40) |
+           (static_cast<uint64_t>(u[6]) << 48) |
+           (static_cast<uint64_t>(u[7]) << 56);
+}
+
 void write_u32_le_raw(char* p, uint32_t v) {
     auto* u = reinterpret_cast<uint8_t*>(p);
     u[0] = static_cast<uint8_t>(v & 0xFFu);
@@ -58,6 +70,13 @@ void write_u16_le_raw(char* p, uint16_t v) {
     auto* u = reinterpret_cast<uint8_t*>(p);
     u[0] = static_cast<uint8_t>(v & 0xFFu);
     u[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+}
+
+void forge_array_size(std::vector<uint8_t>& raw, size_t arr_ofs, uint32_t forged_size) {
+    ASSERT_LE(arr_ofs + sizeof(morphe::PackedNodeLayout), raw.size());
+    auto* node = reinterpret_cast<morphe::PackedNodeLayout*>(raw.data() + arr_ofs);
+    node->size_kc = ((forged_size << NODE_SIZE_SHIFT) & NODE_SIZE_MASK) |
+                    (node->size_kc & NODE_KEY_COUNT_MASK);
 }
 
 } // namespace
@@ -91,13 +110,14 @@ TEST(MorpheKVGRpcProtocol, All14OpcodesRoundTripAndInvalidOpcodeRejection) {
         const std::string frame = encode_rpc_frame(hdr, payload);
         ASSERT_EQ(frame.size(), kRpcHeaderSize + payload.size());
 
-        // Verify exact little-endian wire layout
+        // Verify exact little-endian wire layout for all 24 header bytes
         EXPECT_EQ(read_u32_le_raw(frame.data() + 0), kRpcMagic);
         EXPECT_EQ(read_u16_le_raw(frame.data() + 4), kRpcVersion);
         EXPECT_EQ(static_cast<uint8_t>(frame[6]), static_cast<uint8_t>(hdr.opcode));
         EXPECT_EQ(static_cast<uint8_t>(frame[7]), hdr.flags);
         EXPECT_EQ(read_u32_le_raw(frame.data() + 8), hdr.cluster_id);
         EXPECT_EQ(read_u32_le_raw(frame.data() + 12), static_cast<uint32_t>(payload.size()));
+        EXPECT_EQ(read_u64_le_raw(frame.data() + 16), hdr.request_id);
 
         RpcHeader dec{};
         std::string_view dec_payload;
@@ -234,7 +254,7 @@ TEST(MorpheKVGRpcProtocol, MultiReadRequestAndResponseRoundTripAll5Kinds) {
         GraphReadOp{GraphReadKind::OutNeighbors, 42ULL, "KNOWS", 0.75, 250},
         GraphReadOp{GraphReadKind::InNeighbors, 99ULL, "CONTAINS", -12.5, 500},
         GraphReadOp{GraphReadKind::RawKey, 0ULL, std::string("raw:\0key", 8), 0.0, 1},
-        GraphReadOp{GraphReadKind::PrefixScan, 0ULL, "meta:scope:", 1.0, 10000},
+        GraphReadOp{GraphReadKind::PrefixScan, 0ULL, "meta:scope:", 1.0, std::numeric_limits<size_t>::max()},
     };
 
     morphe::Buffer req_buf;
@@ -248,7 +268,9 @@ TEST(MorpheKVGRpcProtocol, MultiReadRequestAndResponseRoundTripAll5Kinds) {
         EXPECT_EQ(dec_ops[i].node_id, ops[i].node_id);
         EXPECT_EQ(dec_ops[i].key_or_label, ops[i].key_or_label);
         EXPECT_DOUBLE_EQ(dec_ops[i].min_weight, ops[i].min_weight);
-        EXPECT_EQ(dec_ops[i].limit, ops[i].limit);
+        const size_t expected_limit = std::min<size_t>(
+            ops[i].limit, static_cast<size_t>(std::numeric_limits<int64_t>::max()));
+        EXPECT_EQ(dec_ops[i].limit, expected_limit);
     }
 
     // Empty request list round-trip
@@ -314,6 +336,8 @@ TEST(MorpheKVGRpcProtocol, PropertyIndexScanRoundTripAllOps) {
         {"scope_bet_ft", PropertyQuery{"score", PropertyOp::Between, "", 1.25, 9.75, false, true}, 302},
         {"scope_bet_ff", PropertyQuery{"score", PropertyOp::Between, "", -100.5, 100.5, false, false}, 303},
         {"scope_unit", PropertyQuery{"mass", PropertyOp::UnitEq, "kg"}, 42},
+        {"scope_sizemax", PropertyQuery{"count", PropertyOp::Gte, "", 0.0, std::numeric_limits<double>::infinity(), true, true}, std::numeric_limits<size_t>::max()},
+        {std::string("sc\0bin\xff", 7), PropertyQuery{std::string("at\0tr", 5), PropertyOp::Eq, std::string("va\0l\x01", 5)}, 12},
     };
 
     for (const auto& c : cases) {
@@ -342,7 +366,9 @@ TEST(MorpheKVGRpcProtocol, PropertyIndexScanRoundTripAllOps) {
         }
         EXPECT_EQ(dec_q.min_inclusive, c.q.min_inclusive);
         EXPECT_EQ(dec_q.max_inclusive, c.q.max_inclusive);
-        EXPECT_EQ(dec_limit, c.limit);
+        const size_t expected_limit = std::min<size_t>(
+            c.limit, static_cast<size_t>(std::numeric_limits<int64_t>::max()));
+        EXPECT_EQ(dec_limit, expected_limit);
     }
 
     // Reject empty / invalid buffer
@@ -362,4 +388,229 @@ TEST(MorpheKVGRpcProtocol, PropertyIndexScanRoundTripAllOps) {
         invalid_op_buf.set_i64(0, "l"_hk, 10);
     }
     EXPECT_FALSE(deserialize_prop_index_scan(invalid_op_buf.view(), bad_scope, bad_q, bad_limit));
+}
+
+TEST(MorpheKVGRpcProtocol, RejectForgedArrSizeAndMalformedDtos) {
+    using namespace morphe::literals;
+
+    // (a) Forged huge arr_size on "ops", "res", and "kv" must return false without OOM
+    {
+        const std::vector<GraphReadOp> ops = {
+            GraphReadOp{GraphReadKind::NodePayload, 1ULL, "", 0.0, 1},
+        };
+        morphe::Buffer buf;
+        serialize_multi_read_request(ops, buf);
+        std::vector<uint8_t> raw(buf.data(), buf.data() + buf.size());
+        auto arr_ofs = morphe::BufferView(raw.data(), raw.size()).try_get_arr(0, "ops"_hk);
+        ASSERT_TRUE(arr_ofs.has_value());
+        forge_array_size(raw, *arr_ofs, 0x03FFFFFFu);
+
+        std::vector<GraphReadOp> dec_ops;
+        EXPECT_FALSE(deserialize_multi_read_request(morphe::BufferView(raw.data(), raw.size()), dec_ops));
+        EXPECT_TRUE(dec_ops.empty());
+    }
+    {
+        std::vector<GraphReadResult> res(1);
+        res[0].found = true;
+        res[0].kv_entries = {{"k1", "v1"}};
+        morphe::Buffer buf;
+        serialize_multi_read_response(res, buf);
+
+        // Forge huge "res" array size
+        {
+            std::vector<uint8_t> raw(buf.data(), buf.data() + buf.size());
+            auto res_ofs = morphe::BufferView(raw.data(), raw.size()).try_get_arr(0, "res"_hk);
+            ASSERT_TRUE(res_ofs.has_value());
+            forge_array_size(raw, *res_ofs, 0x03FFFFFFu);
+
+            std::vector<GraphReadResult> dec_res;
+            EXPECT_FALSE(deserialize_multi_read_response(morphe::BufferView(raw.data(), raw.size()), dec_res));
+            EXPECT_TRUE(dec_res.empty());
+        }
+
+        // Forge huge nested "kv" array size
+        {
+            std::vector<uint8_t> raw(buf.data(), buf.data() + buf.size());
+            morphe::BufferView bv(raw.data(), raw.size());
+            auto res_ofs = bv.try_get_arr(0, "res"_hk);
+            ASSERT_TRUE(res_ofs.has_value());
+            auto obj0 = bv.arr_try_get_obj(*res_ofs, 0);
+            ASSERT_TRUE(obj0.has_value());
+            auto kv_ofs = bv.try_get_arr(*obj0, "kv"_hk);
+            ASSERT_TRUE(kv_ofs.has_value());
+            forge_array_size(raw, *kv_ofs, 0x03FFFFFFu);
+
+            std::vector<GraphReadResult> dec_res;
+            EXPECT_FALSE(deserialize_multi_read_response(morphe::BufferView(raw.data(), raw.size()), dec_res));
+            EXPECT_TRUE(dec_res.empty());
+        }
+    }
+
+    // (b) "n" bytes with length % 8 != 0 rejected
+    for (size_t bad_len : {size_t{1}, size_t{5}, size_t{9}}) {
+        morphe::Buffer buf;
+        buf.init_object();
+        const size_t arr = buf.set_arr(0, "res"_hk);
+        const size_t obj = buf.arr_append_obj(arr);
+        buf.set_bool(obj, "f"_hk, true);
+        std::string bad_bytes(bad_len, '\x42');
+        buf.set_bytes(obj, "n"_hk, rpc_detail::as_bytes(bad_bytes));
+
+        std::vector<GraphReadResult> dec_res;
+        EXPECT_FALSE(deserialize_multi_read_response(buf.view(), dec_res)) << "bad_len=" << bad_len;
+    }
+
+    // (c) Out-of-range GraphReadKind (-1, 5) rejected
+    for (int64_t bad_kind : {int64_t{-1}, int64_t{5}, int64_t{99}}) {
+        morphe::Buffer buf;
+        buf.init_object();
+        const size_t arr = buf.set_arr(0, "ops"_hk);
+        const size_t obj = buf.arr_append_obj(arr);
+        buf.set_i64(obj, "k"_hk, bad_kind);
+
+        std::vector<GraphReadOp> dec_ops;
+        EXPECT_FALSE(deserialize_multi_read_request(buf.view(), dec_ops)) << "bad_kind=" << bad_kind;
+    }
+
+    // (d) Negative limit (-1) rejected in multi-read request and property-index scan
+    {
+        morphe::Buffer buf;
+        buf.init_object();
+        const size_t arr = buf.set_arr(0, "ops"_hk);
+        const size_t obj = buf.arr_append_obj(arr);
+        buf.set_i64(obj, "k"_hk, 0);
+        buf.set_i64(obj, "l"_hk, -1);
+
+        std::vector<GraphReadOp> dec_ops;
+        EXPECT_FALSE(deserialize_multi_read_request(buf.view(), dec_ops));
+    }
+    {
+        morphe::Buffer buf;
+        buf.init_object();
+        buf.set_bytes(0, "sc"_hk, rpc_detail::as_bytes("s"));
+        buf.set_bytes(0, "a"_hk, rpc_detail::as_bytes("a"));
+        buf.set_i64(0, "op"_hk, 0);
+        buf.set_i64(0, "l"_hk, -1);
+
+        std::string sc;
+        PropertyQuery q{};
+        size_t lim = 0;
+        EXPECT_FALSE(deserialize_prop_index_scan(buf.view(), sc, q, lim));
+    }
+
+    // (e) Wrong field type on optional fields rejected across all 3 deserializers
+    // Multi-read request: "l" as string, "w" as string, "n" as string, "s" as i64
+    {
+        morphe::Buffer buf;
+        buf.init_object();
+        const size_t arr = buf.set_arr(0, "ops"_hk);
+        const size_t obj = buf.arr_append_obj(arr);
+        buf.set_i64(obj, "k"_hk, 0);
+        buf.set_str(obj, "l"_hk, "not-an-int");
+        std::vector<GraphReadOp> dec_ops;
+        EXPECT_FALSE(deserialize_multi_read_request(buf.view(), dec_ops));
+    }
+    {
+        morphe::Buffer buf;
+        buf.init_object();
+        const size_t arr = buf.set_arr(0, "ops"_hk);
+        const size_t obj = buf.arr_append_obj(arr);
+        buf.set_i64(obj, "k"_hk, 1);
+        buf.set_str(obj, "w"_hk, "not-a-double");
+        std::vector<GraphReadOp> dec_ops;
+        EXPECT_FALSE(deserialize_multi_read_request(buf.view(), dec_ops));
+    }
+    {
+        morphe::Buffer buf;
+        buf.init_object();
+        const size_t arr = buf.set_arr(0, "ops"_hk);
+        const size_t obj = buf.arr_append_obj(arr);
+        buf.set_i64(obj, "k"_hk, 0);
+        buf.set_str(obj, "n"_hk, "not-a-node-id");
+        std::vector<GraphReadOp> dec_ops;
+        EXPECT_FALSE(deserialize_multi_read_request(buf.view(), dec_ops));
+    }
+    {
+        morphe::Buffer buf;
+        buf.init_object();
+        const size_t arr = buf.set_arr(0, "ops"_hk);
+        const size_t obj = buf.arr_append_obj(arr);
+        buf.set_i64(obj, "k"_hk, 3);
+        buf.set_i64(obj, "s"_hk, 123);
+        std::vector<GraphReadOp> dec_ops;
+        EXPECT_FALSE(deserialize_multi_read_request(buf.view(), dec_ops));
+    }
+
+    // Multi-read response: "b" as i64, "n" as string, "kv" as i64
+    {
+        morphe::Buffer buf;
+        buf.init_object();
+        const size_t arr = buf.set_arr(0, "res"_hk);
+        const size_t obj = buf.arr_append_obj(arr);
+        buf.set_bool(obj, "f"_hk, true);
+        buf.set_i64(obj, "b"_hk, 42);
+        std::vector<GraphReadResult> dec_res;
+        EXPECT_FALSE(deserialize_multi_read_response(buf.view(), dec_res));
+    }
+    {
+        morphe::Buffer buf;
+        buf.init_object();
+        const size_t arr = buf.set_arr(0, "res"_hk);
+        const size_t obj = buf.arr_append_obj(arr);
+        buf.set_bool(obj, "f"_hk, true);
+        buf.set_str(obj, "n"_hk, "12345678");
+        std::vector<GraphReadResult> dec_res;
+        EXPECT_FALSE(deserialize_multi_read_response(buf.view(), dec_res));
+    }
+    {
+        morphe::Buffer buf;
+        buf.init_object();
+        const size_t arr = buf.set_arr(0, "res"_hk);
+        const size_t obj = buf.arr_append_obj(arr);
+        buf.set_bool(obj, "f"_hk, true);
+        buf.set_i64(obj, "kv"_hk, 7);
+        std::vector<GraphReadResult> dec_res;
+        EXPECT_FALSE(deserialize_multi_read_response(buf.view(), dec_res));
+    }
+
+    // Property-index scan: "v" as i64, "mn" as string, "mx" as bool, "mni" as i64, "mxi" as string
+    auto make_base_pidx = []() {
+        morphe::Buffer b;
+        b.init_object();
+        b.set_bytes(0, "sc"_hk, rpc_detail::as_bytes("s"));
+        b.set_bytes(0, "a"_hk, rpc_detail::as_bytes("a"));
+        b.set_i64(0, "op"_hk, static_cast<int64_t>(PropertyOp::Between));
+        b.set_i64(0, "l"_hk, 10);
+        return b;
+    };
+    {
+        morphe::Buffer buf = make_base_pidx();
+        buf.set_i64(0, "v"_hk, 123);
+        std::string sc; PropertyQuery q{}; size_t lim = 0;
+        EXPECT_FALSE(deserialize_prop_index_scan(buf.view(), sc, q, lim));
+    }
+    {
+        morphe::Buffer buf = make_base_pidx();
+        buf.set_str(0, "mn"_hk, "bad");
+        std::string sc; PropertyQuery q{}; size_t lim = 0;
+        EXPECT_FALSE(deserialize_prop_index_scan(buf.view(), sc, q, lim));
+    }
+    {
+        morphe::Buffer buf = make_base_pidx();
+        buf.set_bool(0, "mx"_hk, true);
+        std::string sc; PropertyQuery q{}; size_t lim = 0;
+        EXPECT_FALSE(deserialize_prop_index_scan(buf.view(), sc, q, lim));
+    }
+    {
+        morphe::Buffer buf = make_base_pidx();
+        buf.set_i64(0, "mni"_hk, 1);
+        std::string sc; PropertyQuery q{}; size_t lim = 0;
+        EXPECT_FALSE(deserialize_prop_index_scan(buf.view(), sc, q, lim));
+    }
+    {
+        morphe::Buffer buf = make_base_pidx();
+        buf.set_str(0, "mxi"_hk, "true");
+        std::string sc; PropertyQuery q{}; size_t lim = 0;
+        EXPECT_FALSE(deserialize_prop_index_scan(buf.view(), sc, q, lim));
+    }
 }
