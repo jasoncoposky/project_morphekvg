@@ -70,7 +70,7 @@ target_link_libraries(morphekvg_engine INTERFACE
 set(_default_dendron_dir "${CMAKE_CURRENT_SOURCE_DIR}/../project_dendron")
 set(DENDRON_DIR "${_default_dendron_dir}" CACHE PATH "Path to project_dendron repository")
 set(_default_enable_dendron_query OFF)
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../project_dendron/CMakeLists.txt")
+if(EXISTS "${DENDRON_DIR}/CMakeLists.txt")
     set(_default_enable_dendron_query ON)
 endif()
 option(MORPHEKVG_ENABLE_DENDRON_QUERY "Enable domain-agnostic Dendron query executor (morphekvg.row@1 + CompiledLens)" ${_default_enable_dendron_query})

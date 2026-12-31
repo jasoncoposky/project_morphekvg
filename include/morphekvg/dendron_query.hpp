@@ -70,6 +70,11 @@ inline constexpr uint32_t kHashAttrLabel = dendron::djb2_hash("label");
 inline constexpr uint32_t kHashAttrDir = dendron::djb2_hash("dir");
 
 inline constexpr size_t kMaxInlineAliases = 16;
+inline constexpr size_t kMaxSteps = 16;
+inline constexpr size_t kDefaultMaxIntermediatePaths = 100000;
+inline constexpr size_t kDefaultMaxResultRows = 100000;
+inline constexpr size_t kMaxAstPayloadBytes = 1024u * 1024u;
+inline constexpr size_t kMaxCacheablePayloadBytes = 256u * 1024u;
 
 inline bool is_valid_lite3_object_bytes(const uint8_t* data, size_t size) noexcept {
     if (data == nullptr || size < morphe::config::node_size) {
@@ -177,7 +182,7 @@ inline dendron::Value read_borrowed_value_from_view(morphe::BufferView view,
     return read_value_from_view_at(view, rp.parent_ofs, morphe::HashedKey(rp.leaf));
 }
 
-inline dendron::Value read_borrowed_value_from_node(Node* node, std::string_view name) noexcept {
+inline dendron::Value read_borrowed_value_from_node(Node* node, std::string_view name) {
     if (node == nullptr || name.empty()) {
         return dendron::Value::null();
     }
@@ -272,27 +277,32 @@ inline bool adjacency_has_edge(const Engine& engine,
 }
 
 inline dendron::Value handle_row_field(dendron::ExecContext& ctx, dendron::NodeView node) {
-    const auto* name_attr = node.find_attr_hashed(kHashAttrName, "name");
-    if (name_attr == nullptr || name_attr->value.type_id() != dendron::kTypeString) {
-        ctx.set_error(dendron::ErrorCode::MissingRequiredAttr, node.id());
-        return dendron::Value::null();
-    }
-    const auto* rctx = ctx.host().get<const DendronRowContext>(kDendronRowContextHostSlot);
-    if (rctx == nullptr) {
-        ctx.set_error(dendron::ErrorCode::DomainValidationFailed, node.id());
-        return dendron::Value::null();
-    }
-    std::string_view alias;
-    if (const auto* alias_attr = node.find_attr_hashed(kHashAttrAlias, "alias")) {
-        if (alias_attr->value.type_id() == dendron::kTypeString) {
-            alias = alias_attr->value.as_string_view();
+    try {
+        const auto* name_attr = node.find_attr_hashed(kHashAttrName, "name");
+        if (name_attr == nullptr || name_attr->value.type_id() != dendron::kTypeString) {
+            ctx.set_error(dendron::ErrorCode::MissingRequiredAttr, node.id());
+            return dendron::Value::null();
         }
-    }
-    Node* target_node = resolve_alias_node(*rctx, alias);
-    if (target_node == nullptr) {
+        const auto* rctx = ctx.host().get<const DendronRowContext>(kDendronRowContextHostSlot);
+        if (rctx == nullptr) {
+            ctx.set_error(dendron::ErrorCode::DomainValidationFailed, node.id());
+            return dendron::Value::null();
+        }
+        std::string_view alias;
+        if (const auto* alias_attr = node.find_attr_hashed(kHashAttrAlias, "alias")) {
+            if (alias_attr->value.type_id() == dendron::kTypeString) {
+                alias = alias_attr->value.as_string_view();
+            }
+        }
+        Node* target_node = resolve_alias_node(*rctx, alias);
+        if (target_node == nullptr) {
+            return dendron::Value::null();
+        }
+        return read_borrowed_value_from_node(target_node, name_attr->value.as_string_view());
+    } catch (...) {
+        ctx.set_error(dendron::ErrorCode::WireDecodeError, node.id());
         return dendron::Value::null();
     }
-    return read_borrowed_value_from_node(target_node, name_attr->value.as_string_view());
 }
 
 inline dendron::Value handle_row_ctx_field(dendron::ExecContext& ctx, dendron::NodeView node) {
@@ -404,8 +414,25 @@ inline dendron::Value handle_row_has_edge(dendron::ExecContext& ctx, dendron::No
 }
 
 // ============================================================================
-// Typed formatting & sorting helpers
+// Typed Formatting, Strict Weak Ordering & Key Encoding Helpers
 // ============================================================================
+
+inline int compare_i64_f64_exact(int64_t i, double d) noexcept {
+    // Deterministic NaN placement: NaN sorts strictly before all finite/infinite numbers.
+    if (std::isnan(d)) return 1;
+    // Exact IEEE-754 double bounds for int64_t: [-2^63, 2^63)
+    constexpr double kMinI64 = -9223372036854775808.0;
+    constexpr double kMaxI64Plus1 = 9223372036854775808.0;
+    if (d < kMinI64) return 1;
+    if (d >= kMaxI64Plus1) return -1;
+    const double tr = std::trunc(d);
+    const int64_t di = static_cast<int64_t>(tr);
+    if (i < di) return -1;
+    if (i > di) return 1;
+    if (d > tr) return -1;
+    if (d < tr) return 1;
+    return 0;
+}
 
 struct CellValue {
     enum class Kind : uint8_t { Empty = 0, Int64 = 1, Float64 = 2, String = 3 };
@@ -414,20 +441,61 @@ struct CellValue {
     double f64 = 0.0;
     std::string str;
 
-    static int compare(const CellValue& a, const CellValue& b) noexcept {
-        if ((a.kind == Kind::Int64 || a.kind == Kind::Float64) &&
-            (b.kind == Kind::Int64 || b.kind == Kind::Float64)) {
-            if (a.kind == Kind::Int64 && b.kind == Kind::Int64) {
-                return (a.i64 < b.i64) ? -1 : (a.i64 > b.i64 ? 1 : 0);
-            }
-            const double da = (a.kind == Kind::Float64) ? a.f64 : static_cast<double>(a.i64);
-            const double db = (b.kind == Kind::Float64) ? b.f64 : static_cast<double>(b.i64);
-            return (da < db) ? -1 : (da > db ? 1 : 0);
+    static constexpr int kind_rank(Kind k) noexcept {
+        switch (k) {
+            case Kind::Empty:   return 0;
+            case Kind::Int64:
+            case Kind::Float64: return 1;
+            case Kind::String:  return 2;
         }
-        const int cmp = a.str.compare(b.str);
-        return (cmp < 0) ? -1 : (cmp > 0 ? 1 : 0);
+        return 0;
+    }
+
+    // Provable strict weak ordering across all types:
+    //   Empty < Numeric (NaN < -inf < reals < +inf, exact i64/f64 comparison) < String.
+    static int compare(const CellValue& a, const CellValue& b) noexcept {
+        const int ra = kind_rank(a.kind);
+        const int rb = kind_rank(b.kind);
+        if (ra != rb) {
+            return (ra < rb) ? -1 : 1;
+        }
+        if (ra == 0) {
+            return 0;
+        }
+        if (ra == 2) {
+            const int cmp = a.str.compare(b.str);
+            return (cmp < 0) ? -1 : (cmp > 0 ? 1 : 0);
+        }
+        if (a.kind == Kind::Int64 && b.kind == Kind::Int64) {
+            return (a.i64 < b.i64) ? -1 : (a.i64 > b.i64 ? 1 : 0);
+        }
+        if (a.kind == Kind::Float64 && b.kind == Kind::Float64) {
+            const bool na = std::isnan(a.f64);
+            const bool nb = std::isnan(b.f64);
+            if (na && nb) return 0;
+            if (na) return -1;
+            if (nb) return 1;
+            return (a.f64 < b.f64) ? -1 : (a.f64 > b.f64 ? 1 : 0);
+        }
+        if (a.kind == Kind::Int64) {
+            return compare_i64_f64_exact(a.i64, b.f64);
+        }
+        return -compare_i64_f64_exact(b.i64, a.f64);
     }
 };
+
+inline void append_length_prefixed(std::string& dst, std::string_view s) {
+    const uint32_t len = static_cast<uint32_t>(
+        std::min<size_t>(s.size(), std::numeric_limits<uint32_t>::max()));
+    const char hdr[4] = {
+        static_cast<char>(len & 0xFFu),
+        static_cast<char>((len >> 8) & 0xFFu),
+        static_cast<char>((len >> 16) & 0xFFu),
+        static_cast<char>((len >> 24) & 0xFFu),
+    };
+    dst.append(hdr, 4);
+    dst.append(s.data(), len);
+}
 
 inline void format_i64_into(int64_t v, std::string& out) {
     char buf[32];
@@ -691,43 +759,6 @@ inline bool is_valid_agg_i64(int64_t v) noexcept {
     return (v >= 0 && v <= 4) || v == static_cast<int64_t>(Query::AggOp::None);
 }
 
-inline std::optional<uint64_t> parse_fp_hex(std::string_view sv) noexcept {
-    if (sv.size() >= 2 && sv[0] == '0' && (sv[1] == 'x' || sv[1] == 'X')) {
-        sv.remove_prefix(2);
-    }
-    if (sv.empty() || sv.size() > 16) return std::nullopt;
-    uint64_t val = 0;
-    for (char c : sv) {
-        uint64_t d = 0;
-        if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
-        else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(10 + (c - 'a'));
-        else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(10 + (c - 'A'));
-        else return std::nullopt;
-        val = (val << 4) | d;
-    }
-    return val;
-}
-
-inline bool verify_optional_schema_fingerprint(const morphe::Buffer& buf,
-                                               uint64_t expected_fp) noexcept {
-    static constexpr morphe::HashedKey kKeySchemaFp("schema_fingerprint");
-    const morphe::Type fp_ty = buf.get_type_noexcept(0, kKeySchemaFp);
-    if (fp_ty == morphe::Type::Invalid) {
-        return true;
-    }
-    if (fp_ty == morphe::Type::String) {
-        auto sv = buf.try_get_str(0, kKeySchemaFp);
-        if (!sv) return false;
-        auto parsed = parse_fp_hex(*sv);
-        return parsed.has_value() && *parsed == expected_fp;
-    }
-    if (fp_ty == morphe::Type::Int64) {
-        auto iv = buf.try_get_i64(0, kKeySchemaFp);
-        return iv.has_value() && static_cast<uint64_t>(*iv) == expected_fp;
-    }
-    return false;
-}
-
 inline std::string format_diagnostics(const std::vector<dendron::Diagnostic>& diags,
                                       std::string_view fallback) {
     if (diags.empty()) {
@@ -864,7 +895,6 @@ public:
         std::string* err = nullptr,
         dendron::ExecLimits limits = {10000, 32, 1024},
         size_t max_output_bytes = kRpcMaxPayloadBytes) {
-        using namespace morphe::literals;
         out.clear();
         if (err != nullptr) {
             err->clear();
@@ -878,40 +908,106 @@ public:
             return st;
         };
 
-        if (!dendron_detail::is_valid_lite3_object_view(envelope)) {
-            return fail(RpcStatus::InvalidFrame, "Malformed or truncated query envelope");
+        ParsedPlan plan;
+        std::string local_err;
+        if (!parse_envelope(engine, envelope, plan, local_err)) {
+            return fail(RpcStatus::InvalidFrame, local_err);
         }
 
-        // Parsed plan representation
-        enum class SeedKind : uint8_t { Nodes = 0, KvPrefix = 1, PropIndex = 2 };
-        struct StepSpec {
-            bool is_out = true;
-            std::string label;
-            std::string as_alias;
-            std::string from_alias;
-            double min_weight = -999999.0;
-        };
-        struct ProjSpec {
-            std::string alias;
-            std::string prop;
-            Query::AggOp agg = Query::AggOp::None;
-            bool distinct = false;
-        };
-        struct SortSpec {
-            std::string alias;
-            std::string prop;
-            bool asc = true;
-        };
-        struct GroupSpec {
-            std::string alias;
-            std::string prop;
-        };
+        std::shared_ptr<const dendron::BytecodeProgram> pred_prog;
+        if (plan.has_pred) {
+            pred_prog = get_or_compile_predicate(plan.pred_bytes, local_err);
+            if (!pred_prog) {
+                return fail(RpcStatus::InvalidFrame,
+                            local_err.empty() ? "Invalid predicate_l3 program" : local_err);
+            }
+        }
 
+        std::shared_ptr<const dendron::CompiledLens> compiled_lens;
+        if (plan.has_lens) {
+            compiled_lens = get_or_compile_lens(plan.lens_bytes, limits, local_err);
+            if (!compiled_lens) {
+                return fail(RpcStatus::InvalidFrame,
+                            local_err.empty() ? "Invalid lens_l3 program" : local_err);
+            }
+        }
+
+        std::vector<uint64_t> frontier;
+        const RpcStatus seed_st = resolve_frontier(engine, plan, principal_id, frontier, local_err);
+        if (seed_st != RpcStatus::Ok) {
+            return fail(seed_st, local_err);
+        }
+
+        std::vector<EvalRow> rows;
+        const RpcStatus eval_st = traverse_and_eval(
+            engine, plan, frontier, pred_prog, compiled_lens, principal_id, limits, rows, local_err);
+        if (eval_st != RpcStatus::Ok) {
+            return fail(eval_st, local_err);
+        }
+
+        try {
+            if (!plan.groups.empty() || plan.has_agg) {
+                apply_grouping(plan, rows);
+            }
+            apply_distinct_sort_page(plan, rows);
+        } catch (const std::exception& e) {
+            return fail(RpcStatus::InternalError, e.what());
+        } catch (...) {
+            return fail(RpcStatus::InternalError, "Unexpected error post-processing query rows");
+        }
+
+        const RpcStatus ser_st = serialize_output(plan, rows, out, max_output_bytes, local_err);
+        if (ser_st != RpcStatus::Ok) {
+            return fail(ser_st, local_err);
+        }
+        return RpcStatus::Ok;
+    }
+
+private:
+    enum class SeedKind : uint8_t { Nodes = 0, KvPrefix = 1, PropIndex = 2 };
+
+    struct StepSpec {
+        bool is_out = true;
+        std::string label;
+        std::string as_alias;
+        std::string from_alias;
+        double min_weight = -999999.0;
+        size_t source_slot = SIZE_MAX;
+        size_t target_slot = 0;
+    };
+
+    struct ProjSpec {
+        std::string alias;
+        std::string prop;
+        std::string full_name;
+        size_t slot = SIZE_MAX;
+        Query::AggOp agg = Query::AggOp::None;
+        bool distinct = false;
+    };
+
+    struct SortSpec {
+        std::string alias;
+        std::string prop;
+        std::string key;
+        size_t slot = SIZE_MAX;
+        bool asc = true;
+    };
+
+    struct GroupSpec {
+        std::string alias;
+        std::string prop;
+        std::string key;
+        size_t slot = SIZE_MAX;
+    };
+
+    struct ParsedPlan {
         std::string root_alias = "a";
+        std::vector<std::string> alias_names;
+        size_t root_slot = 0;
         SeedKind seed_kind = SeedKind::Nodes;
         std::vector<uint64_t> seed_node_ids;
         std::string seed_kv_prefix;
-        size_t seed_scan_limit = engine.get_settings().prefix_scan_limit;
+        size_t seed_scan_limit = 100000;
         std::string seed_prop_scope;
         PropertyQuery seed_prop_query{};
         std::vector<StepSpec> steps;
@@ -924,12 +1020,49 @@ public:
         std::vector<ProjSpec> projections;
         std::vector<SortSpec> sorts;
         std::vector<GroupSpec> groups;
+        bool has_agg = false;
+        bool needs_fields = false;
         bool distinct = false;
         std::optional<size_t> row_limit;
         std::optional<size_t> row_offset;
         bool flat_rows = true;
 
-        // ---- Phase 1: Parse & validate envelope fail-closed ----
+        size_t intern_alias(std::string_view a) {
+            for (size_t i = 0; i < alias_names.size(); ++i) {
+                if (alias_names[i] == a) return i;
+            }
+            alias_names.emplace_back(a);
+            return alias_names.size() - 1;
+        }
+
+        size_t find_alias(std::string_view a) const noexcept {
+            for (size_t i = 0; i < alias_names.size(); ++i) {
+                if (alias_names[i] == a) return i;
+            }
+            return SIZE_MAX;
+        }
+    };
+
+    struct EvalRow {
+        std::vector<std::string> projected_values;
+        std::unordered_map<std::string, dendron_detail::CellValue> fields;
+    };
+
+    // ---- Phase 1: Parse & validate envelope fail-closed ----
+    static bool parse_envelope(Engine& engine,
+                               morphe::BufferView envelope,
+                               ParsedPlan& plan,
+                               std::string& err_out) {
+        using namespace morphe::literals;
+        auto reject = [&](std::string_view msg) -> bool {
+            err_out.assign(msg.data(), msg.size());
+            return false;
+        };
+
+        if (!dendron_detail::is_valid_lite3_object_view(envelope)) {
+            return reject("Malformed or truncated query envelope");
+        }
+
         try {
             const size_t max_objs = envelope.size() / morphe::config::node_size;
             size_t decoded_objs = 0;
@@ -949,88 +1082,87 @@ public:
             std::string_view root_alias_sv = "a";
             bool present = false;
             if (!dendron_detail::read_opt_str(envelope, 0, "root_alias"_hk, root_alias_sv, present)) {
-                return fail(RpcStatus::InvalidFrame, "Invalid 'root_alias' field");
+                return reject("Invalid 'root_alias' field");
             }
             if (present) {
                 if (root_alias_sv.empty() || !claim_bytes(root_alias_sv.size())) {
-                    return fail(RpcStatus::InvalidFrame, "Empty or over-budget 'root_alias'");
+                    return reject("Empty or over-budget 'root_alias'");
                 }
-                root_alias.assign(root_alias_sv.data(), root_alias_sv.size());
+                plan.root_alias.assign(root_alias_sv.data(), root_alias_sv.size());
             }
 
             // 2. seed (required object)
             size_t seed_ofs = 0;
             if (!dendron_detail::read_opt_obj(envelope, 0, "seed"_hk, seed_ofs, present) || !present) {
-                return fail(RpcStatus::InvalidFrame, "Missing or invalid 'seed' object");
+                return reject("Missing or invalid 'seed' object");
             }
             std::string_view seed_type_sv;
             bool st_present = false;
             if (!dendron_detail::read_opt_str(envelope, seed_ofs, "type"_hk, seed_type_sv, st_present) ||
                 !st_present || seed_type_sv.empty()) {
-                return fail(RpcStatus::InvalidFrame, "Missing or invalid 'seed.type'");
+                return reject("Missing or invalid 'seed.type'");
             }
 
             const size_t max_scan_limit = std::min<size_t>(
                 engine.get_settings().prefix_scan_limit,
                 std::numeric_limits<size_t>::max() / 4);
+            plan.seed_scan_limit = max_scan_limit;
 
             if (seed_type_sv == "nodes") {
-                seed_kind = SeedKind::Nodes;
+                plan.seed_kind = SeedKind::Nodes;
                 const morphe::Type ids_ty = envelope.get_type_noexcept(seed_ofs, "ids"_hk);
                 if (ids_ty == morphe::Type::Bytes) {
                     auto b = envelope.try_get_bytes(seed_ofs, "ids"_hk);
                     if (!b || (b->size() % sizeof(uint64_t) != 0) || !claim_bytes(b->size())) {
-                        return fail(RpcStatus::InvalidFrame, "Invalid packed 'seed.ids' bytes");
+                        return reject("Invalid packed 'seed.ids' bytes");
                     }
                     const size_t cnt = b->size() / sizeof(uint64_t);
-                    seed_node_ids.reserve(cnt);
+                    plan.seed_node_ids.reserve(cnt);
                     const auto* raw = reinterpret_cast<const uint8_t*>(b->data());
                     for (size_t i = 0; i < cnt; ++i) {
-                        seed_node_ids.push_back(rpc_detail::read_u64_le(raw + i * sizeof(uint64_t)));
+                        plan.seed_node_ids.push_back(rpc_detail::read_u64_le(raw + i * sizeof(uint64_t)));
                     }
                 } else if (ids_ty == morphe::Type::Array) {
                     auto arr_ofs = envelope.try_get_arr(seed_ofs, "ids"_hk);
                     if (!arr_ofs) {
-                        return fail(RpcStatus::InvalidFrame, "Invalid 'seed.ids' array");
+                        return reject("Invalid 'seed.ids' array");
                     }
                     const uint32_t cnt = envelope.arr_size(*arr_ofs);
                     if (cnt > envelope.size() / sizeof(int64_t) ||
                         !claim_bytes(static_cast<size_t>(cnt) * sizeof(int64_t))) {
-                        return fail(RpcStatus::InvalidFrame, "'seed.ids' array exceeds envelope budget");
+                        return reject("'seed.ids' array exceeds envelope budget");
                     }
-                    seed_node_ids.reserve(cnt);
+                    plan.seed_node_ids.reserve(cnt);
                     for (uint32_t i = 0; i < cnt; ++i) {
                         auto iv = envelope.arr_try_get_i64(*arr_ofs, i);
                         if (!iv) {
-                            return fail(RpcStatus::InvalidFrame, "Non-integer element in 'seed.ids'");
+                            return reject("Non-integer element in 'seed.ids'");
                         }
-                        seed_node_ids.push_back(static_cast<uint64_t>(*iv));
+                        plan.seed_node_ids.push_back(static_cast<uint64_t>(*iv));
                     }
                 } else {
-                    return fail(RpcStatus::InvalidFrame, "Missing or invalid 'seed.ids'");
+                    return reject("Missing or invalid 'seed.ids'");
                 }
             } else if (seed_type_sv == "kv_prefix") {
-                seed_kind = SeedKind::KvPrefix;
+                plan.seed_kind = SeedKind::KvPrefix;
                 std::string_view pfx_sv;
                 bool pfx_p = false;
                 if (!dendron_detail::read_opt_str(envelope, seed_ofs, "prefix"_hk, pfx_sv, pfx_p) ||
                     !pfx_p || pfx_sv.empty() || !claim_bytes(pfx_sv.size())) {
-                    return fail(RpcStatus::InvalidFrame, "Missing or invalid 'seed.prefix'");
+                    return reject("Missing or invalid 'seed.prefix'");
                 }
-                seed_kv_prefix.assign(pfx_sv.data(), pfx_sv.size());
+                plan.seed_kv_prefix.assign(pfx_sv.data(), pfx_sv.size());
                 int64_t lim_v = 0;
                 bool lim_p = false;
                 if (!dendron_detail::read_opt_i64(envelope, seed_ofs, "limit"_hk, lim_v, lim_p)) {
-                    return fail(RpcStatus::InvalidFrame, "Invalid 'seed.limit'");
+                    return reject("Invalid 'seed.limit'");
                 }
                 if (lim_p) {
-                    if (lim_v < 0) return fail(RpcStatus::InvalidFrame, "Negative 'seed.limit'");
-                    seed_scan_limit = std::min<size_t>(static_cast<size_t>(lim_v), max_scan_limit);
-                } else {
-                    seed_scan_limit = max_scan_limit;
+                    if (lim_v < 0) return reject("Negative 'seed.limit'");
+                    plan.seed_scan_limit = std::min<size_t>(static_cast<size_t>(lim_v), max_scan_limit);
                 }
             } else if (seed_type_sv == "prop_index") {
-                seed_kind = SeedKind::PropIndex;
+                plan.seed_kind = SeedKind::PropIndex;
                 std::string_view sc_sv;
                 bool sc_p = false;
                 std::string_view attr_sv;
@@ -1043,76 +1175,76 @@ public:
                     !attr_p || attr_sv.empty() ||
                     !dendron_detail::read_opt_i64(envelope, seed_ofs, "op"_hk, op_v, op_p) ||
                     !op_p || op_v < 0 || op_v > static_cast<int64_t>(PropertyOp::UnitEq)) {
-                    return fail(RpcStatus::InvalidFrame, "Invalid 'seed' prop_index fields");
+                    return reject("Invalid 'seed' prop_index fields");
                 }
                 if (!claim_bytes(sc_sv.size()) || !claim_bytes(attr_sv.size())) {
-                    return fail(RpcStatus::InvalidFrame, "'seed' prop_index fields exceed budget");
+                    return reject("'seed' prop_index fields exceed budget");
                 }
-                seed_prop_scope.assign(sc_sv.data(), sc_sv.size());
-                seed_prop_query.attr.assign(attr_sv.data(), attr_sv.size());
-                seed_prop_query.op = static_cast<PropertyOp>(op_v);
+                plan.seed_prop_scope.assign(sc_sv.data(), sc_sv.size());
+                plan.seed_prop_query.attr.assign(attr_sv.data(), attr_sv.size());
+                plan.seed_prop_query.op = static_cast<PropertyOp>(op_v);
 
                 std::string_view val_sv;
                 if (!dendron_detail::read_opt_str(envelope, seed_ofs, "val"_hk, val_sv, present)) {
-                    return fail(RpcStatus::InvalidFrame, "Invalid 'seed.val'");
+                    return reject("Invalid 'seed.val'");
                 }
                 if (present) {
-                    if (!claim_bytes(val_sv.size())) {
-                        return fail(RpcStatus::InvalidFrame, "'seed.val' exceeds budget");
-                    }
-                    seed_prop_query.val.assign(val_sv.data(), val_sv.size());
+                    if (!claim_bytes(val_sv.size())) return reject("'seed.val' exceeds budget");
+                    plan.seed_prop_query.val.assign(val_sv.data(), val_sv.size());
                 }
 
                 double num_v = 0.0;
                 if (!dendron_detail::read_opt_number(envelope, seed_ofs, "num_min"_hk, num_v, present)) {
-                    return fail(RpcStatus::InvalidFrame, "Invalid or non-finite 'seed.num_min'");
+                    return reject("Invalid or non-finite 'seed.num_min'");
                 }
-                if (present) seed_prop_query.num_min = num_v;
+                if (present) plan.seed_prop_query.num_min = num_v;
                 if (!dendron_detail::read_opt_number(envelope, seed_ofs, "num_max"_hk, num_v, present)) {
-                    return fail(RpcStatus::InvalidFrame, "Invalid or non-finite 'seed.num_max'");
+                    return reject("Invalid or non-finite 'seed.num_max'");
                 }
-                if (present) seed_prop_query.num_max = num_v;
+                if (present) plan.seed_prop_query.num_max = num_v;
 
                 bool b_v = true;
                 if (!dendron_detail::read_opt_bool(envelope, seed_ofs, "min_inclusive"_hk, b_v, present)) {
-                    return fail(RpcStatus::InvalidFrame, "Invalid 'seed.min_inclusive'");
+                    return reject("Invalid 'seed.min_inclusive'");
                 }
-                if (present) seed_prop_query.min_inclusive = b_v;
+                if (present) plan.seed_prop_query.min_inclusive = b_v;
                 if (!dendron_detail::read_opt_bool(envelope, seed_ofs, "max_inclusive"_hk, b_v, present)) {
-                    return fail(RpcStatus::InvalidFrame, "Invalid 'seed.max_inclusive'");
+                    return reject("Invalid 'seed.max_inclusive'");
                 }
-                if (present) seed_prop_query.max_inclusive = b_v;
+                if (present) plan.seed_prop_query.max_inclusive = b_v;
 
                 int64_t lim_v = 0;
                 if (!dendron_detail::read_opt_i64(envelope, seed_ofs, "limit"_hk, lim_v, present)) {
-                    return fail(RpcStatus::InvalidFrame, "Invalid 'seed.limit'");
+                    return reject("Invalid 'seed.limit'");
                 }
                 if (present) {
-                    if (lim_v < 0) return fail(RpcStatus::InvalidFrame, "Negative 'seed.limit'");
-                    seed_scan_limit = std::min<size_t>(static_cast<size_t>(lim_v), max_scan_limit);
+                    if (lim_v < 0) return reject("Negative 'seed.limit'");
+                    plan.seed_scan_limit = std::min<size_t>(static_cast<size_t>(lim_v), max_scan_limit);
                 } else {
-                    seed_scan_limit = std::min<size_t>(100000, max_scan_limit);
+                    plan.seed_scan_limit = std::min<size_t>(100000, max_scan_limit);
                 }
             } else {
-                return fail(RpcStatus::InvalidFrame, "Unknown 'seed.type'");
+                return reject("Unknown 'seed.type'");
             }
 
-            // 3. steps (optional array)
+            // 3. steps (optional array, capped at kMaxSteps)
             size_t steps_ofs = 0;
             if (!dendron_detail::read_opt_arr(envelope, 0, "steps"_hk, steps_ofs, present)) {
-                return fail(RpcStatus::InvalidFrame, "Invalid 'steps' field");
+                return reject("Invalid 'steps' field");
             }
             if (present) {
                 const uint32_t nsteps = envelope.arr_size(steps_ofs);
-                if (!claim_objs(nsteps)) {
-                    return fail(RpcStatus::InvalidFrame, "'steps' array exceeds envelope budget");
+                if (nsteps > dendron_detail::kMaxSteps) {
+                    return reject("Too many traversal steps (max 16)");
                 }
-                steps.reserve(nsteps);
+                if (!claim_objs(nsteps)) {
+                    return reject("'steps' array exceeds envelope budget");
+                }
+                plan.steps.reserve(nsteps);
                 for (uint32_t i = 0; i < nsteps; ++i) {
                     auto st_ofs = envelope.arr_try_get_obj(steps_ofs, i);
-                    if (!st_ofs) {
-                        return fail(RpcStatus::InvalidFrame, "Non-object entry in 'steps'");
-                    }
+                    if (!st_ofs) return reject("Non-object entry in 'steps'");
+
                     std::string_view dir_sv;
                     bool dir_p = false;
                     std::string_view lbl_sv;
@@ -1122,24 +1254,24 @@ public:
                     if (!dendron_detail::read_opt_str(envelope, *st_ofs, "dir"_hk, dir_sv, dir_p) || !dir_p ||
                         !dendron_detail::read_opt_str(envelope, *st_ofs, "label"_hk, lbl_sv, lbl_p) || !lbl_p ||
                         !dendron_detail::read_opt_str(envelope, *st_ofs, "as"_hk, as_sv, as_p) || !as_p || as_sv.empty()) {
-                        return fail(RpcStatus::InvalidFrame, "Invalid step fields in 'steps'");
+                        return reject("Invalid step fields in 'steps'");
                     }
                     if (dir_sv != "out" && dir_sv != "in") {
-                        return fail(RpcStatus::InvalidFrame, "Invalid step 'dir' (expected 'out' or 'in')");
+                        return reject("Invalid step 'dir' (expected 'out' or 'in')");
                     }
                     std::string_view from_sv;
                     bool from_p = false;
                     if (!dendron_detail::read_opt_str(envelope, *st_ofs, "from"_hk, from_sv, from_p)) {
-                        return fail(RpcStatus::InvalidFrame, "Invalid step 'from'");
+                        return reject("Invalid step 'from'");
                     }
                     if (!claim_bytes(lbl_sv.size()) || !claim_bytes(as_sv.size()) ||
                         (from_p && !claim_bytes(from_sv.size()))) {
-                        return fail(RpcStatus::InvalidFrame, "Step strings exceed envelope budget");
+                        return reject("Step strings exceed envelope budget");
                     }
                     double min_w = -999999.0;
                     bool mw_p = false;
                     if (!dendron_detail::read_opt_number(envelope, *st_ofs, "min_weight"_hk, min_w, mw_p)) {
-                        return fail(RpcStatus::InvalidFrame, "Invalid or non-finite step 'min_weight'");
+                        return reject("Invalid or non-finite step 'min_weight'");
                     }
                     StepSpec sp{};
                     sp.is_out = (dir_sv == "out");
@@ -1149,31 +1281,35 @@ public:
                         sp.from_alias.assign(from_sv.data(), from_sv.size());
                     }
                     sp.min_weight = min_w;
-                    steps.push_back(std::move(sp));
+                    plan.steps.push_back(std::move(sp));
                 }
             }
 
-            // 4. predicate_l3 (optional Bytes)
-            if (!dendron_detail::read_opt_bytes(envelope, 0, "predicate_l3"_hk, pred_bytes, has_pred)) {
-                return fail(RpcStatus::InvalidFrame, "Invalid 'predicate_l3' field (expected Bytes)");
+            // 4. predicate_l3 (optional Bytes, <= kMaxAstPayloadBytes)
+            if (!dendron_detail::read_opt_bytes(envelope, 0, "predicate_l3"_hk, plan.pred_bytes, plan.has_pred)) {
+                return reject("Invalid 'predicate_l3' field (expected Bytes)");
             }
-            if (has_pred) {
-                if (pred_bytes.empty() || !claim_bytes(pred_bytes.size()) ||
+            if (plan.has_pred) {
+                if (plan.pred_bytes.empty() ||
+                    plan.pred_bytes.size() > dendron_detail::kMaxAstPayloadBytes ||
+                    !claim_bytes(plan.pred_bytes.size()) ||
                     !dendron_detail::is_valid_lite3_object_bytes(
-                        reinterpret_cast<const uint8_t*>(pred_bytes.data()), pred_bytes.size())) {
-                    return fail(RpcStatus::InvalidFrame, "Malformed 'predicate_l3' Lite3 buffer");
+                        reinterpret_cast<const uint8_t*>(plan.pred_bytes.data()), plan.pred_bytes.size())) {
+                    return reject("Malformed or oversized 'predicate_l3' Lite3 buffer");
                 }
             }
 
-            // 5. lens_l3 (optional Bytes)
-            if (!dendron_detail::read_opt_bytes(envelope, 0, "lens_l3"_hk, lens_bytes, has_lens)) {
-                return fail(RpcStatus::InvalidFrame, "Invalid 'lens_l3' field (expected Bytes)");
+            // 5. lens_l3 (optional Bytes, <= kMaxAstPayloadBytes)
+            if (!dendron_detail::read_opt_bytes(envelope, 0, "lens_l3"_hk, plan.lens_bytes, plan.has_lens)) {
+                return reject("Invalid 'lens_l3' field (expected Bytes)");
             }
-            if (has_lens) {
-                if (lens_bytes.empty() || !claim_bytes(lens_bytes.size()) ||
+            if (plan.has_lens) {
+                if (plan.lens_bytes.empty() ||
+                    plan.lens_bytes.size() > dendron_detail::kMaxAstPayloadBytes ||
+                    !claim_bytes(plan.lens_bytes.size()) ||
                     !dendron_detail::is_valid_lite3_object_bytes(
-                        reinterpret_cast<const uint8_t*>(lens_bytes.data()), lens_bytes.size())) {
-                    return fail(RpcStatus::InvalidFrame, "Malformed 'lens_l3' Lite3 buffer");
+                        reinterpret_cast<const uint8_t*>(plan.lens_bytes.data()), plan.lens_bytes.size())) {
+                    return reject("Malformed or oversized 'lens_l3' Lite3 buffer");
                 }
             }
 
@@ -1181,35 +1317,32 @@ public:
             std::span<const std::byte> ctx_bytes{};
             bool has_ctx = false;
             if (!dendron_detail::read_opt_bytes(envelope, 0, "ctx_l3"_hk, ctx_bytes, has_ctx)) {
-                return fail(RpcStatus::InvalidFrame, "Invalid 'ctx_l3' field (expected Bytes)");
+                return reject("Invalid 'ctx_l3' field (expected Bytes)");
             }
             if (has_ctx && !ctx_bytes.empty()) {
                 if (!claim_bytes(ctx_bytes.size()) ||
                     !dendron_detail::is_valid_lite3_object_bytes(
                         reinterpret_cast<const uint8_t*>(ctx_bytes.data()), ctx_bytes.size())) {
-                    return fail(RpcStatus::InvalidFrame, "Malformed 'ctx_l3' Lite3 buffer");
+                    return reject("Malformed 'ctx_l3' Lite3 buffer");
                 }
-                ctx_owned_buf = morphe::Buffer(
+                plan.ctx_owned_buf = morphe::Buffer(
                     reinterpret_cast<const uint8_t*>(ctx_bytes.data()), ctx_bytes.size());
-                ctx_view = ctx_owned_buf.view();
+                plan.ctx_view = plan.ctx_owned_buf.view();
             }
 
             // 7. projections (optional array)
             size_t proj_ofs = 0;
             if (!dendron_detail::read_opt_arr(envelope, 0, "projections"_hk, proj_ofs, present)) {
-                return fail(RpcStatus::InvalidFrame, "Invalid 'projections' field");
+                return reject("Invalid 'projections' field");
             }
             if (present) {
                 const uint32_t nproj = envelope.arr_size(proj_ofs);
-                if (!claim_objs(nproj)) {
-                    return fail(RpcStatus::InvalidFrame, "'projections' exceeds envelope budget");
-                }
-                projections.reserve(nproj);
+                if (!claim_objs(nproj)) return reject("'projections' exceeds envelope budget");
+                plan.projections.reserve(nproj);
                 for (uint32_t i = 0; i < nproj; ++i) {
                     auto p_ofs = envelope.arr_try_get_obj(proj_ofs, i);
-                    if (!p_ofs) {
-                        return fail(RpcStatus::InvalidFrame, "Non-object entry in 'projections'");
-                    }
+                    if (!p_ofs) return reject("Non-object entry in 'projections'");
+
                     std::string_view alias_sv;
                     bool a_p = false;
                     std::string_view prop_sv;
@@ -1217,54 +1350,54 @@ public:
                     if (!dendron_detail::read_opt_str(envelope, *p_ofs, "alias"_hk, alias_sv, a_p) ||
                         !dendron_detail::read_opt_str(envelope, *p_ofs, "prop"_hk, prop_sv, pr_p) ||
                         !pr_p || prop_sv.empty()) {
-                        return fail(RpcStatus::InvalidFrame, "Invalid projection entry");
+                        return reject("Invalid projection entry");
                     }
-                    const std::string_view eff_alias = (a_p && !alias_sv.empty()) ? alias_sv : std::string_view(root_alias);
+                    const std::string_view eff_alias =
+                        (a_p && !alias_sv.empty()) ? alias_sv : std::string_view(plan.root_alias);
                     if ((a_p && !claim_bytes(alias_sv.size())) || !claim_bytes(prop_sv.size())) {
-                        return fail(RpcStatus::InvalidFrame, "Projection strings exceed envelope budget");
+                        return reject("Projection strings exceed envelope budget");
                     }
                     Query::AggOp agg = Query::AggOp::None;
                     int64_t agg_v = static_cast<int64_t>(Query::AggOp::None);
                     bool agg_p = false;
                     if (!dendron_detail::read_opt_i64(envelope, *p_ofs, "agg"_hk, agg_v, agg_p)) {
-                        return fail(RpcStatus::InvalidFrame, "Invalid projection 'agg'");
+                        return reject("Invalid projection 'agg'");
                     }
                     if (agg_p) {
                         if (!dendron_detail::is_valid_agg_i64(agg_v)) {
-                            return fail(RpcStatus::InvalidFrame, "Out-of-range projection 'agg'");
+                            return reject("Out-of-range projection 'agg'");
                         }
                         agg = static_cast<Query::AggOp>(agg_v);
                     }
                     bool dist_v = false;
                     bool dist_p = false;
                     if (!dendron_detail::read_opt_bool(envelope, *p_ofs, "distinct"_hk, dist_v, dist_p)) {
-                        return fail(RpcStatus::InvalidFrame, "Invalid projection 'distinct'");
+                        return reject("Invalid projection 'distinct'");
                     }
-                    projections.push_back(ProjSpec{
-                        std::string(eff_alias),
-                        std::string(prop_sv),
-                        agg,
-                        dist_p ? dist_v : false,
-                    });
+                    ProjSpec ps{};
+                    ps.alias.assign(eff_alias.data(), eff_alias.size());
+                    ps.prop.assign(prop_sv.data(), prop_sv.size());
+                    ps.full_name = ps.alias + "." + ps.prop;
+                    ps.agg = agg;
+                    ps.distinct = dist_p ? dist_v : false;
+                    if (agg != Query::AggOp::None) plan.has_agg = true;
+                    plan.projections.push_back(std::move(ps));
                 }
             }
 
             // 8. sorts (optional array)
             size_t sorts_ofs = 0;
             if (!dendron_detail::read_opt_arr(envelope, 0, "sorts"_hk, sorts_ofs, present)) {
-                return fail(RpcStatus::InvalidFrame, "Invalid 'sorts' field");
+                return reject("Invalid 'sorts' field");
             }
             if (present) {
                 const uint32_t nsorts = envelope.arr_size(sorts_ofs);
-                if (!claim_objs(nsorts)) {
-                    return fail(RpcStatus::InvalidFrame, "'sorts' exceeds envelope budget");
-                }
-                sorts.reserve(nsorts);
+                if (!claim_objs(nsorts)) return reject("'sorts' exceeds envelope budget");
+                plan.sorts.reserve(nsorts);
                 for (uint32_t i = 0; i < nsorts; ++i) {
                     auto s_ofs = envelope.arr_try_get_obj(sorts_ofs, i);
-                    if (!s_ofs) {
-                        return fail(RpcStatus::InvalidFrame, "Non-object entry in 'sorts'");
-                    }
+                    if (!s_ofs) return reject("Non-object entry in 'sorts'");
+
                     std::string_view alias_sv;
                     bool a_p = false;
                     std::string_view prop_sv;
@@ -1272,41 +1405,40 @@ public:
                     if (!dendron_detail::read_opt_str(envelope, *s_ofs, "alias"_hk, alias_sv, a_p) ||
                         !dendron_detail::read_opt_str(envelope, *s_ofs, "prop"_hk, prop_sv, pr_p) ||
                         !pr_p || prop_sv.empty()) {
-                        return fail(RpcStatus::InvalidFrame, "Invalid sort entry");
+                        return reject("Invalid sort entry");
                     }
-                    const std::string_view eff_alias = (a_p && !alias_sv.empty()) ? alias_sv : std::string_view(root_alias);
+                    const std::string_view eff_alias =
+                        (a_p && !alias_sv.empty()) ? alias_sv : std::string_view(plan.root_alias);
                     if ((a_p && !claim_bytes(alias_sv.size())) || !claim_bytes(prop_sv.size())) {
-                        return fail(RpcStatus::InvalidFrame, "Sort strings exceed envelope budget");
+                        return reject("Sort strings exceed envelope budget");
                     }
                     bool asc = true;
                     bool asc_p = false;
                     if (!dendron_detail::read_opt_bool(envelope, *s_ofs, "asc"_hk, asc, asc_p)) {
-                        return fail(RpcStatus::InvalidFrame, "Invalid sort 'asc'");
+                        return reject("Invalid sort 'asc'");
                     }
-                    sorts.push_back(SortSpec{
-                        std::string(eff_alias),
-                        std::string(prop_sv),
-                        asc_p ? asc : true,
-                    });
+                    SortSpec ss{};
+                    ss.alias.assign(eff_alias.data(), eff_alias.size());
+                    ss.prop.assign(prop_sv.data(), prop_sv.size());
+                    ss.key = ss.alias + "." + ss.prop;
+                    ss.asc = asc_p ? asc : true;
+                    plan.sorts.push_back(std::move(ss));
                 }
             }
 
             // 9. groups (optional array)
             size_t groups_ofs = 0;
             if (!dendron_detail::read_opt_arr(envelope, 0, "groups"_hk, groups_ofs, present)) {
-                return fail(RpcStatus::InvalidFrame, "Invalid 'groups' field");
+                return reject("Invalid 'groups' field");
             }
             if (present) {
                 const uint32_t ngroups = envelope.arr_size(groups_ofs);
-                if (!claim_objs(ngroups)) {
-                    return fail(RpcStatus::InvalidFrame, "'groups' exceeds envelope budget");
-                }
-                groups.reserve(ngroups);
+                if (!claim_objs(ngroups)) return reject("'groups' exceeds envelope budget");
+                plan.groups.reserve(ngroups);
                 for (uint32_t i = 0; i < ngroups; ++i) {
                     auto g_ofs = envelope.arr_try_get_obj(groups_ofs, i);
-                    if (!g_ofs) {
-                        return fail(RpcStatus::InvalidFrame, "Non-object entry in 'groups'");
-                    }
+                    if (!g_ofs) return reject("Non-object entry in 'groups'");
+
                     std::string_view alias_sv;
                     bool a_p = false;
                     std::string_view prop_sv;
@@ -1314,124 +1446,86 @@ public:
                     if (!dendron_detail::read_opt_str(envelope, *g_ofs, "alias"_hk, alias_sv, a_p) ||
                         !dendron_detail::read_opt_str(envelope, *g_ofs, "prop"_hk, prop_sv, pr_p) ||
                         !pr_p || prop_sv.empty()) {
-                        return fail(RpcStatus::InvalidFrame, "Invalid group entry");
+                        return reject("Invalid group entry");
                     }
-                    const std::string_view eff_alias = (a_p && !alias_sv.empty()) ? alias_sv : std::string_view(root_alias);
+                    const std::string_view eff_alias =
+                        (a_p && !alias_sv.empty()) ? alias_sv : std::string_view(plan.root_alias);
                     if ((a_p && !claim_bytes(alias_sv.size())) || !claim_bytes(prop_sv.size())) {
-                        return fail(RpcStatus::InvalidFrame, "Group strings exceed envelope budget");
+                        return reject("Group strings exceed envelope budget");
                     }
-                    groups.push_back(GroupSpec{std::string(eff_alias), std::string(prop_sv)});
+                    GroupSpec gs{};
+                    gs.alias.assign(eff_alias.data(), eff_alias.size());
+                    gs.prop.assign(prop_sv.data(), prop_sv.size());
+                    gs.key = gs.alias + "." + gs.prop;
+                    plan.groups.push_back(std::move(gs));
                 }
             }
 
-            // 10. distinct (optional bool)
-            if (!dendron_detail::read_opt_bool(envelope, 0, "distinct"_hk, distinct, present)) {
-                return fail(RpcStatus::InvalidFrame, "Invalid 'distinct' field");
+            // 10. distinct / limit / offset / flat_rows
+            if (!dendron_detail::read_opt_bool(envelope, 0, "distinct"_hk, plan.distinct, present)) {
+                return reject("Invalid 'distinct' field");
             }
-
-            // 11. limit (optional i64 >= 0)
             int64_t lim_v = 0;
             if (!dendron_detail::read_opt_i64(envelope, 0, "limit"_hk, lim_v, present)) {
-                return fail(RpcStatus::InvalidFrame, "Invalid 'limit' field");
+                return reject("Invalid 'limit' field");
             }
             if (present) {
-                if (lim_v < 0) return fail(RpcStatus::InvalidFrame, "Negative 'limit'");
-                row_limit = static_cast<size_t>(lim_v);
+                if (lim_v < 0) return reject("Negative 'limit'");
+                plan.row_limit = static_cast<size_t>(lim_v);
             }
-
-            // 12. offset (optional i64 >= 0)
             int64_t ofs_v = 0;
             if (!dendron_detail::read_opt_i64(envelope, 0, "offset"_hk, ofs_v, present)) {
-                return fail(RpcStatus::InvalidFrame, "Invalid 'offset' field");
+                return reject("Invalid 'offset' field");
             }
             if (present) {
-                if (ofs_v < 0) return fail(RpcStatus::InvalidFrame, "Negative 'offset'");
-                row_offset = static_cast<size_t>(ofs_v);
+                if (ofs_v < 0) return reject("Negative 'offset'");
+                plan.row_offset = static_cast<size_t>(ofs_v);
+            }
+            if (!dendron_detail::read_opt_bool(envelope, 0, "flat_rows"_hk, plan.flat_rows, present)) {
+                return reject("Invalid 'flat_rows' field");
             }
 
-            // 13. flat_rows (optional bool, default true)
-            if (!dendron_detail::read_opt_bool(envelope, 0, "flat_rows"_hk, flat_rows, present)) {
-                return fail(RpcStatus::InvalidFrame, "Invalid 'flat_rows' field");
-            }
-        } catch (const std::exception& e) {
-            return fail(RpcStatus::InvalidFrame, e.what());
-        } catch (...) {
-            return fail(RpcStatus::InvalidFrame, "Failed to parse query envelope");
-        }
-
-        // ---- Phase 2: Build alias table & compile/cache predicate + lens ----
-        std::vector<std::string> alias_names;
-        auto intern_alias = [&](std::string_view a) -> size_t {
-            for (size_t i = 0; i < alias_names.size(); ++i) {
-                if (alias_names[i] == a) return i;
-            }
-            alias_names.emplace_back(a);
-            return alias_names.size() - 1;
-        };
-        auto find_alias = [&](std::string_view a) -> size_t {
-            for (size_t i = 0; i < alias_names.size(); ++i) {
-                if (alias_names[i] == a) return i;
-            }
-            return SIZE_MAX;
-        };
-
-        const size_t root_slot = intern_alias(root_alias);
-        struct ResolvedStep {
-            bool is_out = true;
-            std::string_view label;
-            double min_weight = -999999.0;
-            size_t source_slot = SIZE_MAX;
-            size_t target_slot = 0;
-        };
-        std::vector<ResolvedStep> rsteps;
-        rsteps.reserve(steps.size());
-        for (const auto& st : steps) {
-            size_t ss = SIZE_MAX;
-            if (!st.from_alias.empty()) {
-                ss = find_alias(st.from_alias);
-                if (ss == SIZE_MAX) {
-                    return fail(RpcStatus::InvalidFrame, "Step 'from' references unbound alias");
+            // Resolve alias table & slots
+            plan.root_slot = plan.intern_alias(plan.root_alias);
+            for (auto& st : plan.steps) {
+                if (!st.from_alias.empty()) {
+                    st.source_slot = plan.find_alias(st.from_alias);
+                    if (st.source_slot == SIZE_MAX) {
+                        return reject("Step 'from' references unbound alias");
+                    }
+                }
+                st.target_slot = plan.intern_alias(st.as_alias);
+                if (plan.alias_names.size() > dendron_detail::kMaxInlineAliases) {
+                    return reject("Too many query aliases (max 16)");
                 }
             }
-            const size_t ts = intern_alias(st.as_alias);
-            if (alias_names.size() > dendron_detail::kMaxInlineAliases) {
-                return fail(RpcStatus::InvalidFrame, "Too many query aliases (max 16)");
-            }
-            rsteps.push_back(ResolvedStep{st.is_out, st.label, st.min_weight, ss, ts});
+            for (auto& p : plan.projections) p.slot = plan.find_alias(p.alias);
+            for (auto& s : plan.sorts) s.slot = plan.find_alias(s.alias);
+            for (auto& g : plan.groups) g.slot = plan.find_alias(g.alias);
+            plan.needs_fields = (!plan.sorts.empty() || !plan.groups.empty() || plan.has_agg);
+            return true;
+        } catch (const std::exception& e) {
+            return reject(e.what());
+        } catch (...) {
+            return reject("Failed to parse query envelope");
         }
+    }
 
-        std::shared_ptr<const dendron::BytecodeProgram> pred_prog;
-        if (has_pred) {
-            std::string compile_err;
-            pred_prog = get_or_compile_predicate(pred_bytes, compile_err);
-            if (!pred_prog) {
-                return fail(RpcStatus::InvalidFrame,
-                            compile_err.empty() ? "Invalid predicate_l3 program" : compile_err);
-            }
-        }
-
-        std::shared_ptr<const dendron::CompiledLens> compiled_lens;
-        if (has_lens) {
-            std::string compile_err;
-            compiled_lens = get_or_compile_lens(lens_bytes, limits, compile_err);
-            if (!compiled_lens) {
-                return fail(RpcStatus::InvalidFrame,
-                            compile_err.empty() ? "Invalid lens_l3 program" : compile_err);
-            }
-        }
-
-        // ---- Phase 3: Resolve seed frontier ----
-        std::vector<uint64_t> frontier;
+    // ---- Phase 2: Resolve seed frontier ----
+    static RpcStatus resolve_frontier(Engine& engine,
+                                      const ParsedPlan& plan,
+                                      uint32_t principal_id,
+                                      std::vector<uint64_t>& frontier,
+                                      std::string& err_out) {
         try {
-            switch (seed_kind) {
+            switch (plan.seed_kind) {
                 case SeedKind::Nodes: {
-                    frontier = std::move(seed_node_ids);
-                    std::sort(frontier.begin(), frontier.end());
-                    frontier.erase(std::unique(frontier.begin(), frontier.end()), frontier.end());
+                    frontier = plan.seed_node_ids;
                     break;
                 }
                 case SeedKind::KvPrefix: {
-                    auto kvs = engine.scan_kv_prefix(seed_kv_prefix, "", seed_scan_limit, principal_id);
+                    auto kvs = engine.scan_kv_prefix(
+                        plan.seed_kv_prefix, "", plan.seed_scan_limit, principal_id);
                     frontier.reserve(kvs.size());
                     for (const auto& [k, v] : kvs) {
                         uint64_t id = 0;
@@ -1439,13 +1533,11 @@ public:
                             frontier.push_back(id);
                         }
                     }
-                    std::sort(frontier.begin(), frontier.end());
-                    frontier.erase(std::unique(frontier.begin(), frontier.end()), frontier.end());
                     break;
                 }
                 case SeedKind::PropIndex: {
                     auto entities = engine.property_index().query(
-                        seed_prop_scope, seed_prop_query, seed_scan_limit);
+                        plan.seed_prop_scope, plan.seed_prop_query, plan.seed_scan_limit);
                     frontier.reserve(entities.size());
                     for (const auto& ent : entities) {
                         uint64_t id = 0;
@@ -1453,60 +1545,50 @@ public:
                             frontier.push_back(id);
                         }
                     }
-                    std::sort(frontier.begin(), frontier.end());
-                    frontier.erase(std::unique(frontier.begin(), frontier.end()), frontier.end());
                     break;
                 }
             }
+            std::sort(frontier.begin(), frontier.end());
+            frontier.erase(std::unique(frontier.begin(), frontier.end()), frontier.end());
+            return RpcStatus::Ok;
         } catch (const std::exception& e) {
-            return fail(RpcStatus::InternalError, e.what());
+            err_out = e.what();
+            return RpcStatus::InternalError;
         } catch (...) {
-            return fail(RpcStatus::InternalError, "Error resolving query seed frontier");
+            err_out = "Error resolving query seed frontier";
+            return RpcStatus::InternalError;
         }
+    }
 
-        // ---- Phase 4: Traverse hops, evaluate predicate BytecodeVM & CompiledLens ----
-        bool has_agg = false;
-        for (const auto& p : projections) {
-            if (p.agg != Query::AggOp::None) {
-                has_agg = true;
-                break;
+    // ---- Phase 3: Traverse hops, evaluate BytecodeVM predicate & CompiledLens ----
+    static RpcStatus traverse_and_eval(
+        Engine& engine,
+        const ParsedPlan& plan,
+        const std::vector<uint64_t>& frontier,
+        const std::shared_ptr<const dendron::BytecodeProgram>& pred_prog,
+        const std::shared_ptr<const dendron::CompiledLens>& compiled_lens,
+        uint32_t principal_id,
+        dendron::ExecLimits limits,
+        std::vector<EvalRow>& rows,
+        std::string& err_out) {
+        const size_t cap = engine.get_settings().prefix_scan_limit;
+        const size_t max_paths = std::min<size_t>(dendron_detail::kDefaultMaxIntermediatePaths, cap);
+        const size_t max_rows = std::min<size_t>(dendron_detail::kDefaultMaxResultRows, cap);
+
+        const bool can_short_circuit =
+            plan.row_limit.has_value() && plan.sorts.empty() && plan.groups.empty() &&
+            !plan.has_agg && !plan.distinct;
+        size_t short_circuit_target = SIZE_MAX;
+        if (can_short_circuit) {
+            const size_t ofs_val = plan.row_offset.value_or(0);
+            const size_t lim_val = *plan.row_limit;
+            if (lim_val <= SIZE_MAX - ofs_val) {
+                short_circuit_target = ofs_val + lim_val;
+            }
+            if (short_circuit_target == 0) {
+                return RpcStatus::Ok;
             }
         }
-        const bool needs_fields = (!sorts.empty() || !groups.empty() || has_agg);
-
-        const size_t nproj = projections.size();
-        std::vector<std::string> proj_full_names(nproj);
-        std::vector<size_t> proj_slots(nproj);
-        for (size_t i = 0; i < nproj; ++i) {
-            proj_full_names[i] = projections[i].alias + "." + projections[i].prop;
-            proj_slots[i] = find_alias(projections[i].alias);
-        }
-
-        std::vector<std::string> sort_keys(sorts.size());
-        std::vector<size_t> sort_slots(sorts.size());
-        for (size_t i = 0; i < sorts.size(); ++i) {
-            sort_keys[i] = sorts[i].alias + "." + sorts[i].prop;
-            sort_slots[i] = find_alias(sorts[i].alias);
-        }
-
-        std::vector<std::string> group_keys(groups.size());
-        std::vector<size_t> group_slots(groups.size());
-        for (size_t i = 0; i < groups.size(); ++i) {
-            group_keys[i] = groups[i].alias + "." + groups[i].prop;
-            group_slots[i] = find_alias(groups[i].alias);
-        }
-
-        struct TraversalPath {
-            std::array<std::shared_ptr<Node>, dendron_detail::kMaxInlineAliases> slots{};
-            size_t last_slot = 0;
-        };
-
-        struct EvalRow {
-            std::vector<std::string> projected_values;
-            std::unordered_map<std::string, dendron_detail::CellValue> fields;
-        };
-
-        std::vector<EvalRow> rows;
 
         // Reusable stack-allocated VM frames (zero heap allocations per row in BytecodeVM::run)
         dendron::EvalFrame pred_frame;
@@ -1515,11 +1597,11 @@ public:
         std::array<Node*, dendron_detail::kMaxInlineAliases> raw_nodes{};
         DendronRowContext row_ctx{};
         row_ctx.engine = &engine;
-        row_ctx.alias_names = alias_names.data();
+        row_ctx.alias_names = plan.alias_names.data();
         row_ctx.alias_nodes = raw_nodes.data();
-        row_ctx.alias_count = alias_names.size();
-        row_ctx.root_slot = root_slot;
-        row_ctx.ctx = ctx_view;
+        row_ctx.alias_count = plan.alias_names.size();
+        row_ctx.root_slot = plan.root_slot;
+        row_ctx.ctx = plan.ctx_view;
         row_ctx.principal_id = principal_id;
         host_ctx.set(kDendronRowContextHostSlot, &row_ctx);
 
@@ -1530,9 +1612,12 @@ public:
             empty_obj_buf.init_object();
         }
 
+        const size_t nproj = plan.projections.size();
+        bool reached_short_circuit = false;
+
         auto process_candidate_tuple = [&](const std::array<std::shared_ptr<Node>,
                                                             dendron_detail::kMaxInlineAliases>& slots) -> RpcStatus {
-            for (size_t i = 0; i < alias_names.size(); ++i) {
+            for (size_t i = 0; i < plan.alias_names.size(); ++i) {
                 raw_nodes[i] = slots[i].get();
             }
 
@@ -1542,18 +1627,25 @@ public:
                     dendron::BytecodeVM::run(*pred_prog, pred_frame, host_ctx, limits);
                 if (!res.ok()) {
                     if (dendron_detail::is_budget_error(res.error)) {
-                        return fail(RpcStatus::BudgetExceeded, "Predicate execution budget exceeded");
+                        err_out = "Predicate execution budget exceeded";
+                        return RpcStatus::BudgetExceeded;
                     }
-                    return fail(RpcStatus::InternalError, "Predicate execution runtime error");
+                    err_out = "Predicate execution runtime error";
+                    return RpcStatus::InternalError;
                 }
                 if (!res.value.as_bool()) {
                     return RpcStatus::Ok;
                 }
             }
 
+            if (rows.size() >= max_rows) {
+                err_out = "Result row accumulation budget exceeded";
+                return RpcStatus::BudgetExceeded;
+            }
+
             morphe::BufferView lens_view{};
             if (compiled_lens) {
-                Node* root_node = raw_nodes[root_slot];
+                Node* root_node = raw_nodes[plan.root_slot];
                 morphe::BufferView in_view =
                     (root_node != nullptr) ? root_node->payload_view() : morphe::BufferView{};
                 if (in_view.empty() || !dendron_detail::is_valid_lite3_object_view(in_view)) {
@@ -1566,289 +1658,309 @@ public:
 
                 lens_frame.reset();
                 const dendron::ExecResult lres =
-                    compiled_lens->apply(in_view, lens_out, lens_frame, ctx_view);
+                    compiled_lens->apply(in_view, lens_out, lens_frame, plan.ctx_view);
                 if (!lres.ok()) {
                     if (dendron_detail::is_budget_error(lres.error)) {
-                        return fail(RpcStatus::BudgetExceeded, "Lens execution budget exceeded");
+                        err_out = "Lens execution budget exceeded";
+                        return RpcStatus::BudgetExceeded;
                     }
-                    return fail(RpcStatus::InternalError, "Lens execution runtime error");
+                    err_out = "Lens execution runtime error";
+                    return RpcStatus::InternalError;
                 }
                 lens_view = lens_out.view();
             }
+
+            auto read_field = [&](size_t slot, std::string_view prop,
+                                  dendron_detail::CellValue& cell) -> bool {
+                if (compiled_lens && slot == plan.root_slot) {
+                    return dendron_detail::read_cell_from_view(lens_view, prop, cell);
+                }
+                if (slot < plan.alias_names.size() && raw_nodes[slot] != nullptr) {
+                    return dendron_detail::read_cell_from_node(raw_nodes[slot], prop, cell);
+                }
+                return false;
+            };
 
             EvalRow row;
             row.projected_values.resize(nproj);
             dendron_detail::CellValue cell;
             for (size_t i = 0; i < nproj; ++i) {
-                bool ok = false;
-                if (compiled_lens) {
-                    ok = dendron_detail::read_cell_from_view(lens_view, projections[i].prop, cell);
-                } else {
-                    const size_t sl = proj_slots[i];
-                    if (sl < alias_names.size() && raw_nodes[sl] != nullptr) {
-                        ok = dendron_detail::read_cell_from_node(raw_nodes[sl], projections[i].prop, cell);
-                    }
-                }
-                if (ok) {
+                const auto& p = plan.projections[i];
+                if (read_field(p.slot, p.prop, cell)) {
                     row.projected_values[i] = cell.str;
-                    if (needs_fields) {
-                        row.fields[proj_full_names[i]] = cell;
+                    if (plan.needs_fields) {
+                        row.fields[p.full_name] = cell;
                     }
                 }
             }
 
-            if (needs_fields) {
-                for (size_t i = 0; i < sorts.size(); ++i) {
-                    if (row.fields.contains(sort_keys[i])) continue;
-                    bool ok = false;
-                    if (compiled_lens) {
-                        ok = dendron_detail::read_cell_from_view(lens_view, sorts[i].prop, cell);
-                    } else {
-                        const size_t sl = sort_slots[i];
-                        if (sl < alias_names.size() && raw_nodes[sl] != nullptr) {
-                            ok = dendron_detail::read_cell_from_node(raw_nodes[sl], sorts[i].prop, cell);
-                        }
-                    }
-                    if (ok) {
-                        row.fields[sort_keys[i]] = cell;
+            if (plan.needs_fields) {
+                for (const auto& s : plan.sorts) {
+                    if (row.fields.contains(s.key)) continue;
+                    if (read_field(s.slot, s.prop, cell)) {
+                        row.fields[s.key] = cell;
                     }
                 }
-                for (size_t i = 0; i < groups.size(); ++i) {
-                    if (row.fields.contains(group_keys[i])) continue;
-                    bool ok = false;
-                    if (compiled_lens) {
-                        ok = dendron_detail::read_cell_from_view(lens_view, groups[i].prop, cell);
-                    } else {
-                        const size_t sl = group_slots[i];
-                        if (sl < alias_names.size() && raw_nodes[sl] != nullptr) {
-                            ok = dendron_detail::read_cell_from_node(raw_nodes[sl], groups[i].prop, cell);
-                        }
-                    }
-                    if (ok) {
-                        row.fields[group_keys[i]] = cell;
+                for (const auto& g : plan.groups) {
+                    if (row.fields.contains(g.key)) continue;
+                    if (read_field(g.slot, g.prop, cell)) {
+                        row.fields[g.key] = cell;
                     }
                 }
             }
 
             rows.push_back(std::move(row));
+            if (can_short_circuit && rows.size() >= short_circuit_target) {
+                reached_short_circuit = true;
+            }
             return RpcStatus::Ok;
         };
 
         try {
-            if (rsteps.empty()) {
-                // Single-hop fast path (no TraversalPath vector allocation)
-                rows.reserve(frontier.size());
+            if (plan.steps.empty()) {
+                rows.reserve(std::min<size_t>(frontier.size(), std::min(max_rows, short_circuit_target)));
                 std::array<std::shared_ptr<Node>, dendron_detail::kMaxInlineAliases> single_slots{};
                 for (uint64_t nid : frontier) {
                     auto node = engine.get_node(nid);
                     if (!node || !node->try_load_local(principal_id)) continue;
-                    single_slots[root_slot] = std::move(node);
+                    single_slots[plan.root_slot] = std::move(node);
                     const RpcStatus st = process_candidate_tuple(single_slots);
-                    if (st != RpcStatus::Ok) {
-                        return st;
+                    if (st != RpcStatus::Ok) return st;
+                    if (reached_short_circuit) break;
+                }
+                return RpcStatus::Ok;
+            }
+
+            struct TraversalPath {
+                std::array<std::shared_ptr<Node>, dendron_detail::kMaxInlineAliases> slots{};
+                size_t last_slot = 0;
+            };
+
+            if (frontier.size() > max_paths) {
+                err_out = "Initial traversal frontier exceeds intermediate path budget";
+                return RpcStatus::BudgetExceeded;
+            }
+
+            std::vector<TraversalPath> paths;
+            paths.reserve(frontier.size());
+            for (uint64_t nid : frontier) {
+                auto node = engine.get_node(nid);
+                if (!node || !node->try_load_local(principal_id)) continue;
+                TraversalPath p;
+                p.slots[plan.root_slot] = std::move(node);
+                p.last_slot = plan.root_slot;
+                paths.push_back(std::move(p));
+            }
+
+            std::vector<uint64_t> nbr_buf;
+            std::vector<TraversalPath> next_paths;
+            for (const auto& step : plan.steps) {
+                next_paths.clear();
+                next_paths.reserve(std::min(paths.size(), max_paths));
+                for (const auto& path : paths) {
+                    const size_t src_sl = (step.source_slot == SIZE_MAX) ? path.last_slot : step.source_slot;
+                    if (src_sl >= dendron_detail::kMaxInlineAliases || !path.slots[src_sl]) continue;
+                    Node* src_node = path.slots[src_sl].get();
+                    nbr_buf.clear();
+                    if (step.is_out) {
+                        src_node->get_neighbors_into(nbr_buf, step.label, step.min_weight, principal_id);
+                    } else {
+                        src_node->get_in_neighbors_into(nbr_buf, step.label, principal_id);
+                    }
+                    for (uint64_t dst_id : nbr_buf) {
+                        if (next_paths.size() >= max_paths) {
+                            err_out = "Multi-hop traversal intermediate path budget exceeded";
+                            return RpcStatus::BudgetExceeded;
+                        }
+                        auto dst_node = engine.get_node(dst_id);
+                        if (!dst_node || !dst_node->try_load_local(principal_id)) continue;
+                        TraversalPath np = path;
+                        np.slots[step.target_slot] = std::move(dst_node);
+                        np.last_slot = step.target_slot;
+                        next_paths.push_back(std::move(np));
                     }
                 }
-            } else {
-                std::vector<TraversalPath> paths;
-                paths.reserve(frontier.size());
-                for (uint64_t nid : frontier) {
-                    auto node = engine.get_node(nid);
-                    if (!node || !node->try_load_local(principal_id)) continue;
-                    TraversalPath p;
-                    p.slots[root_slot] = std::move(node);
-                    p.last_slot = root_slot;
-                    paths.push_back(std::move(p));
-                }
+                paths.swap(next_paths);
+                if (paths.empty()) break;
+            }
 
-                std::vector<uint64_t> nbr_buf;
-                std::vector<TraversalPath> next_paths;
-                for (const auto& step : rsteps) {
-                    next_paths.clear();
-                    next_paths.reserve(paths.size());
-                    for (const auto& path : paths) {
-                        const size_t src_sl = (step.source_slot == SIZE_MAX) ? path.last_slot : step.source_slot;
-                        if (src_sl >= dendron_detail::kMaxInlineAliases || !path.slots[src_sl]) continue;
-                        Node* src_node = path.slots[src_sl].get();
-                        nbr_buf.clear();
-                        if (step.is_out) {
-                            src_node->get_neighbors_into(nbr_buf, step.label, step.min_weight, principal_id);
-                        } else {
-                            src_node->get_in_neighbors_into(nbr_buf, step.label, principal_id);
-                        }
-                        for (uint64_t dst_id : nbr_buf) {
-                            auto dst_node = engine.get_node(dst_id);
-                            if (!dst_node || !dst_node->try_load_local(principal_id)) continue;
-                            TraversalPath np = path;
-                            np.slots[step.target_slot] = std::move(dst_node);
-                            np.last_slot = step.target_slot;
-                            next_paths.push_back(std::move(np));
-                        }
-                    }
-                    paths.swap(next_paths);
-                    if (paths.empty()) break;
-                }
+            rows.reserve(std::min<size_t>(paths.size(), std::min(max_rows, short_circuit_target)));
+            for (const auto& p : paths) {
+                const RpcStatus st = process_candidate_tuple(p.slots);
+                if (st != RpcStatus::Ok) return st;
+                if (reached_short_circuit) break;
+            }
+            return RpcStatus::Ok;
+        } catch (const std::exception& e) {
+            err_out = e.what();
+            return RpcStatus::InternalError;
+        } catch (...) {
+            err_out = "Unexpected error during graph traversal/evaluation";
+            return RpcStatus::InternalError;
+        }
+    }
 
-                rows.reserve(paths.size());
-                for (const auto& p : paths) {
-                    const RpcStatus st = process_candidate_tuple(p.slots);
-                    if (st != RpcStatus::Ok) {
-                        return st;
+    // ---- Phase 4: Grouping & Aggregation (length-prefixed keys) ----
+    static void apply_grouping(const ParsedPlan& plan, std::vector<EvalRow>& rows) {
+        const size_t nproj = plan.projections.size();
+        std::unordered_map<std::string, std::vector<EvalRow>> parts;
+        std::vector<std::string> order;
+        for (auto& r : rows) {
+            std::string gk;
+            for (const auto& g : plan.groups) {
+                if (auto it = r.fields.find(g.key); it != r.fields.end()) {
+                    dendron_detail::append_length_prefixed(gk, it->second.str);
+                } else {
+                    dendron_detail::append_length_prefixed(gk, {});
+                }
+            }
+            auto [pit, ins] = parts.try_emplace(gk);
+            if (ins) order.push_back(gk);
+            pit->second.push_back(std::move(r));
+        }
+
+        std::vector<EvalRow> grouped;
+        grouped.reserve(order.size());
+        for (const auto& pk : order) {
+            const auto& part = parts[pk];
+            EvalRow agg_row;
+            agg_row.projected_values.resize(nproj);
+            for (const auto& g : plan.groups) {
+                if (!part.empty()) {
+                    if (auto it = part[0].fields.find(g.key); it != part[0].fields.end()) {
+                        agg_row.fields[g.key] = it->second;
                     }
                 }
             }
-
-            // ---- Phase 5: Grouping / Aggregation ----
-            if (!groups.empty() || has_agg) {
-                std::unordered_map<std::string, std::vector<EvalRow>> parts;
-                std::vector<std::string> order;
-                for (auto& r : rows) {
-                    std::string gk;
-                    for (const auto& col : group_keys) {
-                        if (auto it = r.fields.find(col); it != r.fields.end()) {
-                            gk += it->second.str;
+            for (size_t i = 0; i < nproj; ++i) {
+                const auto& p = plan.projections[i];
+                dendron_detail::CellValue cell;
+                if (p.agg == Query::AggOp::None) {
+                    if (!part.empty()) {
+                        if (auto it = part[0].fields.find(p.full_name); it != part[0].fields.end()) {
+                            cell = it->second;
+                        } else if (i < part[0].projected_values.size()) {
+                            cell.kind = dendron_detail::CellValue::Kind::String;
+                            cell.str = part[0].projected_values[i];
                         }
-                        gk.push_back('|');
                     }
-                    auto [pit, ins] = parts.try_emplace(gk);
-                    if (ins) order.push_back(gk);
-                    pit->second.push_back(std::move(r));
-                }
-
-                std::vector<EvalRow> grouped;
-                grouped.reserve(order.size());
-                for (const auto& pk : order) {
-                    const auto& part = parts[pk];
-                    EvalRow agg_row;
-                    agg_row.projected_values.resize(nproj);
-                    for (const auto& col : group_keys) {
-                        if (!part.empty()) {
-                            if (auto it = part[0].fields.find(col); it != part[0].fields.end()) {
-                                agg_row.fields[col] = it->second;
+                } else if (p.agg == Query::AggOp::Count) {
+                    int64_t cnt = 0;
+                    if (p.distinct) {
+                        std::unordered_set<std::string_view> dv;
+                        for (const auto& r : part) {
+                            if (i < r.projected_values.size() && !r.projected_values[i].empty()) {
+                                dv.insert(r.projected_values[i]);
                             }
                         }
+                        cnt = static_cast<int64_t>(dv.size());
+                    } else {
+                        cnt = static_cast<int64_t>(part.size());
                     }
-                    for (size_t i = 0; i < nproj; ++i) {
-                        const auto& p = projections[i];
-                        dendron_detail::CellValue cell;
-                        if (p.agg == Query::AggOp::None) {
-                            if (!part.empty()) {
-                                if (auto it = part[0].fields.find(proj_full_names[i]);
-                                    it != part[0].fields.end()) {
-                                    cell = it->second;
-                                } else if (i < part[0].projected_values.size()) {
-                                    cell.kind = dendron_detail::CellValue::Kind::String;
-                                    cell.str = part[0].projected_values[i];
-                                }
-                            }
-                        } else if (p.agg == Query::AggOp::Count) {
-                            int64_t cnt = 0;
-                            if (p.distinct) {
-                                std::unordered_set<std::string_view> dv;
-                                for (const auto& r : part) {
-                                    if (i < r.projected_values.size() && !r.projected_values[i].empty()) {
-                                        dv.insert(r.projected_values[i]);
-                                    }
-                                }
-                                cnt = static_cast<int64_t>(dv.size());
-                            } else {
-                                cnt = static_cast<int64_t>(part.size());
-                            }
-                            cell.kind = dendron_detail::CellValue::Kind::Int64;
-                            cell.i64 = cnt;
-                            dendron_detail::format_i64_into(cnt, cell.str);
-                        } else {
-                            auto acc = telos_abi::morphekvg_pushdown_agg_init();
-                            for (const auto& r : part) {
-                                if (i >= r.projected_values.size() || r.projected_values[i].empty()) continue;
-                                double d = 0.0;
-                                const auto& s = r.projected_values[i];
-                                auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), d);
-                                if (ec == std::errc{} && ptr == s.data() + s.size()) {
-                                    acc = telos_abi::morphekvg_pushdown_agg_add(acc, d);
-                                }
-                            }
-                            const double fin = telos_abi::morphekvg_pushdown_agg_finalize(
-                                acc, static_cast<uint32_t>(p.agg));
-                            cell.kind = dendron_detail::CellValue::Kind::Float64;
-                            cell.f64 = fin;
-                            dendron_detail::format_f64_into(fin, cell.str);
-                        }
-                        agg_row.projected_values[i] = cell.str;
-                        agg_row.fields[proj_full_names[i]] = std::move(cell);
-                    }
-                    grouped.push_back(std::move(agg_row));
-                }
-                rows = std::move(grouped);
-            }
-
-            // ---- Phase 6: Distinct ----
-            if (distinct && rows.size() > 1) {
-                std::unordered_set<std::string> seen;
-                std::vector<EvalRow> uniq;
-                uniq.reserve(rows.size());
-                for (auto& r : rows) {
-                    std::string k;
-                    for (const auto& v : r.projected_values) {
-                        k += v;
-                        k.push_back('\x1F');
-                    }
-                    if (seen.insert(std::move(k)).second) {
-                        uniq.push_back(std::move(r));
-                    }
-                }
-                rows = std::move(uniq);
-            }
-
-            // ---- Phase 7: Sort ----
-            if (!sorts.empty() && rows.size() > 1) {
-                static const dendron_detail::CellValue kEmptyCell{};
-                std::stable_sort(rows.begin(), rows.end(), [&](const EvalRow& a, const EvalRow& b) {
-                    for (size_t i = 0; i < sorts.size(); ++i) {
-                        const auto ia = a.fields.find(sort_keys[i]);
-                        const auto ib = b.fields.find(sort_keys[i]);
-                        const auto& ca = (ia != a.fields.end()) ? ia->second : kEmptyCell;
-                        const auto& cb = (ib != b.fields.end()) ? ib->second : kEmptyCell;
-                        const int cmp = dendron_detail::CellValue::compare(ca, cb);
-                        if (cmp != 0) {
-                            return sorts[i].asc ? (cmp < 0) : (cmp > 0);
+                    cell.kind = dendron_detail::CellValue::Kind::Int64;
+                    cell.i64 = cnt;
+                    dendron_detail::format_i64_into(cnt, cell.str);
+                } else {
+                    auto acc = telos_abi::morphekvg_pushdown_agg_init();
+                    for (const auto& r : part) {
+                        if (i >= r.projected_values.size() || r.projected_values[i].empty()) continue;
+                        double d = 0.0;
+                        const auto& s = r.projected_values[i];
+                        auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), d);
+                        if (ec == std::errc{} && ptr == s.data() + s.size() && std::isfinite(d)) {
+                            acc = telos_abi::morphekvg_pushdown_agg_add(acc, d);
                         }
                     }
-                    return false;
-                });
+                    const double fin = telos_abi::morphekvg_pushdown_agg_finalize(
+                        acc, static_cast<uint32_t>(p.agg));
+                    cell.kind = dendron_detail::CellValue::Kind::Float64;
+                    cell.f64 = fin;
+                    dendron_detail::format_f64_into(fin, cell.str);
+                }
+                agg_row.projected_values[i] = cell.str;
+                agg_row.fields[p.full_name] = std::move(cell);
             }
+            grouped.push_back(std::move(agg_row));
+        }
+        rows = std::move(grouped);
+    }
 
-            // ---- Phase 8: Verified Pagination (offset / limit) ----
-            const int64_t total = static_cast<int64_t>(rows.size());
-            const int64_t ofs = static_cast<int64_t>(std::min<size_t>(
-                row_offset.value_or(0),
-                static_cast<size_t>(std::numeric_limits<int64_t>::max())));
-            const int64_t lim = static_cast<int64_t>(std::min<size_t>(
-                row_limit.value_or(0),
-                static_cast<size_t>(std::numeric_limits<int64_t>::max())));
-            const int64_t end_idx = telos_abi::morphekvg_query_page_end(
-                total, ofs, lim, row_limit.has_value());
-            if (ofs >= total) {
-                rows.clear();
-            } else {
-                if (end_idx < total) rows.resize(static_cast<size_t>(end_idx));
-                if (ofs > 0) rows.erase(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(ofs));
+    // ---- Phase 5: Distinct (length-prefixed), Strict-Weak Sort & Pagination ----
+    static void apply_distinct_sort_page(const ParsedPlan& plan, std::vector<EvalRow>& rows) {
+        if (plan.distinct && rows.size() > 1) {
+            std::unordered_set<std::string> seen;
+            std::vector<EvalRow> uniq;
+            uniq.reserve(rows.size());
+            for (auto& r : rows) {
+                std::string k;
+                for (const auto& v : r.projected_values) {
+                    dendron_detail::append_length_prefixed(k, v);
+                }
+                if (seen.insert(std::move(k)).second) {
+                    uniq.push_back(std::move(r));
+                }
             }
+            rows = std::move(uniq);
+        }
 
-            // ---- Phase 9: Serialize Output with Output Budget Check ----
+        if (!plan.sorts.empty() && rows.size() > 1) {
+            static const dendron_detail::CellValue kEmptyCell{};
+            std::stable_sort(rows.begin(), rows.end(), [&](const EvalRow& a, const EvalRow& b) {
+                for (const auto& s : plan.sorts) {
+                    const auto ia = a.fields.find(s.key);
+                    const auto ib = b.fields.find(s.key);
+                    const auto& ca = (ia != a.fields.end()) ? ia->second : kEmptyCell;
+                    const auto& cb = (ib != b.fields.end()) ? ib->second : kEmptyCell;
+                    const int cmp = dendron_detail::CellValue::compare(ca, cb);
+                    if (cmp != 0) {
+                        return s.asc ? (cmp < 0) : (cmp > 0);
+                    }
+                }
+                return false;
+            });
+        }
+
+        const int64_t total = static_cast<int64_t>(rows.size());
+        const int64_t ofs = static_cast<int64_t>(std::min<size_t>(
+            plan.row_offset.value_or(0),
+            static_cast<size_t>(std::numeric_limits<int64_t>::max())));
+        const int64_t lim = static_cast<int64_t>(std::min<size_t>(
+            plan.row_limit.value_or(0),
+            static_cast<size_t>(std::numeric_limits<int64_t>::max())));
+        const int64_t end_idx = telos_abi::morphekvg_query_page_end(
+            total, ofs, lim, plan.row_limit.has_value());
+        if (ofs >= total) {
+            rows.clear();
+        } else {
+            if (end_idx < total) rows.resize(static_cast<size_t>(end_idx));
+            if (ofs > 0) rows.erase(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(ofs));
+        }
+    }
+
+    // ---- Phase 6: Serialize Output with Output Budget Check ----
+    static RpcStatus serialize_output(const ParsedPlan& plan,
+                                      const std::vector<EvalRow>& rows,
+                                      morphe::Buffer& out,
+                                      size_t max_output_bytes,
+                                      std::string& err_out) {
+        using namespace morphe::literals;
+        try {
             out.clear();
             out.init_object();
             const size_t rows_ofs = out.set_arr(0, "rows"_hk);
             if (out.size() > max_output_bytes) {
-                return fail(RpcStatus::BudgetExceeded, "Output buffer budget exceeded");
+                err_out = "Output buffer budget exceeded";
+                return RpcStatus::BudgetExceeded;
             }
-            if (flat_rows) {
+            if (plan.flat_rows) {
                 for (const auto& r : rows) {
                     const size_t row_ofs = out.arr_append_arr(rows_ofs);
                     for (const auto& val : r.projected_values) {
                         out.arr_append_str(row_ofs, val);
                     }
                     if (out.size() > max_output_bytes) {
-                        return fail(RpcStatus::BudgetExceeded, "Output buffer budget exceeded");
+                        err_out = "Output buffer budget exceeded";
+                        return RpcStatus::BudgetExceeded;
                     }
                 }
             } else {
@@ -1859,50 +1971,46 @@ public:
                         out.arr_append_str(proj_arr, val);
                     }
                     if (out.size() > max_output_bytes) {
-                        return fail(RpcStatus::BudgetExceeded, "Output buffer budget exceeded");
+                        err_out = "Output buffer budget exceeded";
+                        return RpcStatus::BudgetExceeded;
                     }
                 }
             }
-
             return RpcStatus::Ok;
         } catch (const std::exception& e) {
-            return fail(RpcStatus::InternalError, e.what());
+            err_out = e.what();
+            return RpcStatus::InternalError;
         } catch (...) {
-            return fail(RpcStatus::InternalError, "Unexpected error executing Dendron query");
+            err_out = "Unexpected error serializing query output";
+            return RpcStatus::InternalError;
         }
     }
 
-private:
+    // ========================================================================
+    // Single-Owner Thread-Safe Bounded LRU Cache
+    // ========================================================================
+
     struct PredicateKeyView {
         uint64_t hash = 0;
         std::string_view bytes;
+
+        bool operator==(const PredicateKeyView& o) const noexcept {
+            return hash == o.hash && bytes == o.bytes;
+        }
     };
 
     struct PredicateKey {
         uint64_t hash = 0;
         std::string bytes;
 
-        bool operator==(const PredicateKey& o) const noexcept {
-            return hash == o.hash && bytes == o.bytes;
+        PredicateKeyView view() const noexcept {
+            return PredicateKeyView{hash, bytes};
         }
     };
 
-    struct PredicateKeyHash {
-        using is_transparent = void;
-        size_t operator()(const PredicateKey& k) const noexcept { return static_cast<size_t>(k.hash); }
-        size_t operator()(const PredicateKeyView& k) const noexcept { return static_cast<size_t>(k.hash); }
-    };
-
-    struct PredicateKeyEq {
-        using is_transparent = void;
-        bool operator()(const PredicateKey& a, const PredicateKey& b) const noexcept {
-            return a.hash == b.hash && a.bytes == b.bytes;
-        }
-        bool operator()(const PredicateKey& a, const PredicateKeyView& b) const noexcept {
-            return a.hash == b.hash && std::string_view(a.bytes) == b.bytes;
-        }
-        bool operator()(const PredicateKeyView& a, const PredicateKey& b) const noexcept {
-            return a.hash == b.hash && a.bytes == std::string_view(b.bytes);
+    struct PredicateKeyViewHash {
+        size_t operator()(const PredicateKeyView& k) const noexcept {
+            return static_cast<size_t>(k.hash);
         }
     };
 
@@ -1912,6 +2020,14 @@ private:
         uint32_t max_steps = 0;
         uint16_t max_depth = 0;
         uint32_t max_loop_iterations = 0;
+
+        bool operator==(const LensKeyView& o) const noexcept {
+            return hash == o.hash &&
+                   max_steps == o.max_steps &&
+                   max_depth == o.max_depth &&
+                   max_loop_iterations == o.max_loop_iterations &&
+                   bytes == o.bytes;
+        }
     };
 
     struct LensKey {
@@ -1921,45 +2037,28 @@ private:
         uint16_t max_depth = 0;
         uint32_t max_loop_iterations = 0;
 
-        bool operator==(const LensKey& o) const noexcept {
-            return hash == o.hash &&
-                   max_steps == o.max_steps &&
-                   max_depth == o.max_depth &&
-                   max_loop_iterations == o.max_loop_iterations &&
-                   bytes == o.bytes;
+        LensKeyView view() const noexcept {
+            return LensKeyView{hash, bytes, max_steps, max_depth, max_loop_iterations};
         }
     };
 
-    struct LensKeyHash {
-        using is_transparent = void;
-        size_t operator()(const LensKey& k) const noexcept { return static_cast<size_t>(k.hash); }
-        size_t operator()(const LensKeyView& k) const noexcept { return static_cast<size_t>(k.hash); }
-    };
-
-    struct LensKeyEq {
-        using is_transparent = void;
-        bool operator()(const LensKey& a, const LensKey& b) const noexcept {
-            return a == b;
-        }
-        bool operator()(const LensKey& a, const LensKeyView& b) const noexcept {
-            return a.hash == b.hash &&
-                   a.max_steps == b.max_steps &&
-                   a.max_depth == b.max_depth &&
-                   a.max_loop_iterations == b.max_loop_iterations &&
-                   std::string_view(a.bytes) == b.bytes;
-        }
-        bool operator()(const LensKeyView& a, const LensKey& b) const noexcept {
-            return b.hash == a.hash &&
-                   b.max_steps == a.max_steps &&
-                   b.max_depth == a.max_depth &&
-                   b.max_loop_iterations == a.max_loop_iterations &&
-                   std::string_view(b.bytes) == a.bytes;
+    struct LensKeyViewHash {
+        size_t operator()(const LensKeyView& k) const noexcept {
+            return static_cast<size_t>(k.hash);
         }
     };
 
-    template <typename Key, typename KeyView, typename Value, typename Hash, typename Eq>
+    // Owning Key lives strictly inside `lru`; `map` holds non-owning KeyView
+    // referencing the stable std::list node's `key.bytes`.
+    // Member order guarantees `map` is destroyed BEFORE `lru`.
+    template <typename Key, typename KeyView, typename Value, typename ViewHash>
     struct BoundedLruCache {
         explicit BoundedLruCache(size_t cap) : capacity(cap) {}
+
+        ~BoundedLruCache() {
+            map.clear();
+            lru.clear();
+        }
 
         struct NodeEntry {
             Key key;
@@ -1984,7 +2083,7 @@ private:
         void put(Key&& k, Value val) {
             if (capacity == 0) return;
             std::lock_guard<std::mutex> lk(mu);
-            if (auto it = map.find(k); it != map.end()) {
+            if (auto it = map.find(k.view()); it != map.end()) {
                 it->second->value = std::move(val);
                 if (it->second != lru.begin()) {
                     lru.splice(lru.begin(), lru, it->second);
@@ -1993,11 +2092,16 @@ private:
             }
             if (lru.size() >= capacity) {
                 auto victim = std::prev(lru.end());
-                map.erase(victim->key);
+                map.erase(victim->key.view());
                 lru.erase(victim);
             }
             lru.push_front(NodeEntry{std::move(k), std::move(val)});
-            map.emplace(lru.front().key, lru.begin());
+            try {
+                map.emplace(lru.front().key.view(), lru.begin());
+            } catch (...) {
+                lru.pop_front();
+                throw;
+            }
         }
 
         void clear() {
@@ -2009,14 +2113,14 @@ private:
         size_t capacity = 512;
         mutable std::mutex mu;
         LruList lru;
-        std::unordered_map<Key, typename LruList::iterator, Hash, Eq> map;
+        std::unordered_map<KeyView, typename LruList::iterator, ViewHash> map;
         std::atomic<uint64_t> hits{0};
         std::atomic<uint64_t> misses{0};
     };
 
     static uint64_t hash_lens_key(std::string_view bytes, const dendron::ExecLimits& lim) noexcept {
-        uint64_t h = XXH3_64bits(bytes.data(), bytes.size());
-        uint64_t lim_words[2] = {
+        const uint64_t h = XXH3_64bits(bytes.data(), bytes.size());
+        const uint64_t lim_words[2] = {
             (static_cast<uint64_t>(lim.max_steps) << 32) | static_cast<uint64_t>(lim.max_depth),
             static_cast<uint64_t>(lim.max_loop_iterations),
         };
@@ -2027,9 +2131,12 @@ private:
         std::span<const std::byte> bytes,
         std::string& err_out) {
         const std::string_view sv(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        const uint64_t h = XXH3_64bits(sv.data(), sv.size());
-        if (auto cached = pred_cache_.get(PredicateKeyView{h, sv})) {
-            return cached;
+        const bool cacheable = (bytes.size() <= dendron_detail::kMaxCacheablePayloadBytes);
+        const uint64_t h = cacheable ? XXH3_64bits(sv.data(), sv.size()) : 0;
+        if (cacheable) {
+            if (auto cached = pred_cache_.get(PredicateKeyView{h, sv})) {
+                return cached;
+            }
         }
 
         morphe::Buffer aligned_buf(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
@@ -2056,12 +2163,18 @@ private:
             return nullptr;
         }
         auto mod = std::move(sealed_res.value());
-        if (mod->roots.empty()) {
-            err_out = "predicate_l3 module has no root node";
+        if (mod->roots.size() != 1) {
+            err_out = "predicate_l3 module must have exactly one root node";
+            return nullptr;
+        }
+        const dendron::NodeId root_id = mod->roots[0];
+        if (root_id >= mod->nodes.size() ||
+            mod->nodes[root_id].category != dendron::NodeCategory::Expr) {
+            err_out = "predicate_l3 root node must be an Expr";
             return nullptr;
         }
 
-        auto prog_res = dendron::compile_bytecode(mod, mod->roots[0], *row_schema_, *row_engine_);
+        auto prog_res = dendron::compile_bytecode(mod, root_id, *row_schema_, *row_engine_);
         if (!prog_res.ok()) {
             err_out = dendron_detail::format_diagnostics(
                 prog_res.diagnostics(), "Failed to compile predicate_l3 bytecode");
@@ -2069,7 +2182,9 @@ private:
         }
 
         auto prog = std::move(prog_res.value());
-        pred_cache_.put(PredicateKey{h, std::string(sv.data(), sv.size())}, prog);
+        if (cacheable) {
+            pred_cache_.put(PredicateKey{h, std::string(sv.data(), sv.size())}, prog);
+        }
         return prog;
     }
 
@@ -2078,20 +2193,29 @@ private:
         const dendron::ExecLimits& limits,
         std::string& err_out) {
         const std::string_view sv(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        const uint64_t h = hash_lens_key(sv, limits);
-        if (auto cached = lens_cache_.get(LensKeyView{
-                h, sv, limits.max_steps, limits.max_depth, limits.max_loop_iterations})) {
-            return cached;
+        const bool cacheable = (bytes.size() <= dendron_detail::kMaxCacheablePayloadBytes);
+        const uint64_t h = cacheable ? hash_lens_key(sv, limits) : 0;
+        if (cacheable) {
+            if (auto cached = lens_cache_.get(LensKeyView{
+                    h, sv, limits.max_steps, limits.max_depth, limits.max_loop_iterations})) {
+                return cached;
+            }
         }
 
         morphe::Buffer aligned_buf(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
-        if (!dendron_detail::verify_optional_schema_fingerprint(
-                aligned_buf, lens_schema_->fingerprint())) {
-            err_out = "lens_l3 schema_fingerprint mismatch";
+        dendron::DecodeOptions dec_opts{};
+        dec_opts.verify_fingerprint = true;
+        dec_opts.validate_on_decode = true;
+        dec_opts.record_spans = false;
+
+        auto dec_res = dendron::decode_lite3(aligned_buf, *lens_schema_, dec_opts);
+        if (!dec_res.ok()) {
+            err_out = dendron_detail::format_diagnostics(
+                dec_res.diagnostics(), "Failed to decode lens_l3");
             return nullptr;
         }
 
-        auto lens_res = dendron::CompiledLens::compile_lite3(aligned_buf, lens_schema_, limits);
+        auto lens_res = dendron::CompiledLens::compile(dec_res.value(), lens_schema_, limits);
         if (!lens_res.ok()) {
             err_out = dendron_detail::format_diagnostics(
                 lens_res.diagnostics(), "Failed to compile lens_l3");
@@ -2099,10 +2223,12 @@ private:
         }
 
         auto lens = std::move(lens_res.value());
-        lens_cache_.put(
-            LensKey{h, std::string(sv.data(), sv.size()),
-                    limits.max_steps, limits.max_depth, limits.max_loop_iterations},
-            lens);
+        if (cacheable) {
+            lens_cache_.put(
+                LensKey{h, std::string(sv.data(), sv.size()),
+                        limits.max_steps, limits.max_depth, limits.max_loop_iterations},
+                lens);
+        }
         return lens;
     }
 
@@ -2112,11 +2238,11 @@ private:
 
     BoundedLruCache<PredicateKey, PredicateKeyView,
                     std::shared_ptr<const dendron::BytecodeProgram>,
-                    PredicateKeyHash, PredicateKeyEq>
+                    PredicateKeyViewHash>
         pred_cache_;
     BoundedLruCache<LensKey, LensKeyView,
                     std::shared_ptr<const dendron::CompiledLens>,
-                    LensKeyHash, LensKeyEq>
+                    LensKeyViewHash>
         lens_cache_;
 };
 
