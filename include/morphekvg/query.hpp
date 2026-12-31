@@ -123,6 +123,20 @@ public:
         return *this;
     }
 
+    Query& start_index_prefix(std::string prefix) {
+        if (prefix.empty()) {
+            start_index_prefix_.reset();
+        } else {
+            start_index_prefix_ = std::move(prefix);
+        }
+        return *this;
+    }
+
+    Query& start_property_query(std::string scope, PropertyQuery q, size_t limit = 100000) {
+        start_prop_query_ = PropertyStartSpec{std::move(scope), std::move(q), limit};
+        return *this;
+    }
+
     Query& where(std::string_view alias, std::string_view key, Op op, std::string_view value) {
         root_filters_.where(alias, key, op, value);
         return *this;
@@ -411,6 +425,324 @@ public:
         return buf;
     }
 
+    void execute_to_flat_buffer(morphe::Buffer& out) {
+        using namespace morphe::literals;
+        flat_rows_ = true;
+        auto rows = execute();
+        out.clear();
+        out.init_object();
+        const size_t rows_ofs = out.set_arr(0, "rows"_hk);
+        for (const auto& r : rows) {
+            const size_t row_ofs = out.arr_append_arr(rows_ofs);
+            for (const auto& val : r.projected_values) {
+                out.arr_append_str(row_ofs, val);
+            }
+        }
+    }
+
+    [[nodiscard]] static bool resume(Engine& engine,
+                                     const std::vector<uint64_t>& starting_nodes,
+                                     morphe::BufferView plan,
+                                     morphe::Buffer& out) {
+        using namespace morphe::literals;
+        out.clear();
+        if (plan.empty() || plan.data() == nullptr || plan.size() < morphe::config::node_size) {
+            return false;
+        }
+        const auto* root_packed = reinterpret_cast<const morphe::PackedNodeLayout*>(plan.data());
+        const morphe::NodeView root_nv(root_packed);
+        if (root_nv.type() != morphe::Type::Object ||
+            root_nv.key_count() > morphe::config::node_key_count ||
+            root_nv.size() > plan.size()) {
+            return false;
+        }
+
+        try {
+            const size_t max_objs = plan.size() / morphe::config::node_size;
+            size_t decoded_objs = 0;
+            auto claim_objs = [&](uint32_t count) noexcept -> bool {
+                if (count > max_objs || count > max_objs - decoded_objs) return false;
+                decoded_objs += count;
+                return true;
+            };
+
+            Query q(&engine);
+
+            // 1. root_alias (default "a")
+            std::string_view root_alias = "a";
+            bool present = false;
+            if (!read_opt_str(plan, 0, "root_alias"_hk, root_alias, present)) {
+                return false;
+            }
+            if (present && root_alias.empty()) {
+                return false;
+            }
+            q.match(root_alias);
+            if (!starting_nodes.empty()) {
+                q.starting_nodes_ = starting_nodes;
+            }
+
+            // 2. start_index_prefix (optional)
+            std::string_view idx_prefix;
+            if (!read_opt_str(plan, 0, "start_index_prefix"_hk, idx_prefix, present)) {
+                return false;
+            }
+            if (present && !idx_prefix.empty()) {
+                q.start_index_prefix(std::string(idx_prefix));
+            }
+
+            // 3. prop_query (optional)
+            size_t pq_ofs = 0;
+            if (!read_opt_obj(plan, 0, "prop_query"_hk, pq_ofs, present)) {
+                return false;
+            }
+            if (present) {
+                std::string_view scope_sv;
+                bool sc_present = false;
+                std::string_view attr_sv;
+                bool attr_present = false;
+                int64_t op_v = 0;
+                bool op_present = false;
+                if (!read_opt_str(plan, pq_ofs, "scope"_hk, scope_sv, sc_present) || !sc_present || scope_sv.empty() ||
+                    !read_opt_str(plan, pq_ofs, "attr"_hk, attr_sv, attr_present) || !attr_present || attr_sv.empty() ||
+                    !read_opt_i64(plan, pq_ofs, "op"_hk, op_v, op_present) || !op_present ||
+                    op_v < 0 || op_v > static_cast<int64_t>(PropertyOp::UnitEq)) {
+                    return false;
+                }
+                PropertyQuery pq{};
+                pq.attr.assign(attr_sv.data(), attr_sv.size());
+                pq.op = static_cast<PropertyOp>(op_v);
+
+                std::string_view val_sv;
+                if (!read_opt_str(plan, pq_ofs, "val"_hk, val_sv, present)) return false;
+                if (present) pq.val.assign(val_sv.data(), val_sv.size());
+
+                double num_v = 0.0;
+                if (!read_opt_number(plan, pq_ofs, "num_min"_hk, num_v, present)) return false;
+                if (present) pq.num_min = num_v;
+                if (!read_opt_number(plan, pq_ofs, "num_max"_hk, num_v, present)) return false;
+                if (present) pq.num_max = num_v;
+
+                bool b_v = true;
+                if (!read_opt_bool(plan, pq_ofs, "min_inclusive"_hk, b_v, present)) return false;
+                if (present) pq.min_inclusive = b_v;
+                if (!read_opt_bool(plan, pq_ofs, "max_inclusive"_hk, b_v, present)) return false;
+                if (present) pq.max_inclusive = b_v;
+
+                size_t pq_limit = 100000;
+                int64_t lim_v = 0;
+                if (!read_opt_i64(plan, pq_ofs, "limit"_hk, lim_v, present)) return false;
+                if (present) {
+                    if (lim_v < 0) return false;
+                    pq_limit = static_cast<size_t>(lim_v);
+                }
+                q.start_property_query(std::string(scope_sv), std::move(pq), pq_limit);
+            }
+
+            // 4. steps (optional array)
+            size_t steps_ofs = 0;
+            if (!read_opt_arr(plan, 0, "steps"_hk, steps_ofs, present)) {
+                return false;
+            }
+            if (present) {
+                const uint32_t nsteps = plan.arr_size(steps_ofs);
+                if (!claim_objs(nsteps)) return false;
+                for (uint32_t i = 0; i < nsteps; ++i) {
+                    auto st_ofs = plan.arr_try_get_obj(steps_ofs, i);
+                    if (!st_ofs) return false;
+
+                    std::string_view dir_sv;
+                    bool dir_p = false;
+                    std::string_view lbl_sv;
+                    bool lbl_p = false;
+                    std::string_view as_sv;
+                    bool as_p = false;
+                    if (!read_opt_str(plan, *st_ofs, "dir"_hk, dir_sv, dir_p) || !dir_p ||
+                        !read_opt_str(plan, *st_ofs, "label"_hk, lbl_sv, lbl_p) || !lbl_p ||
+                        !read_opt_str(plan, *st_ofs, "as"_hk, as_sv, as_p) || !as_p || as_sv.empty()) {
+                        return false;
+                    }
+                    std::string_view from_sv;
+                    bool from_p = false;
+                    if (!read_opt_str(plan, *st_ofs, "from"_hk, from_sv, from_p)) {
+                        return false;
+                    }
+                    double min_w = -999999.0;
+                    bool mw_p = false;
+                    if (!read_opt_number(plan, *st_ofs, "min_weight"_hk, min_w, mw_p)) {
+                        return false;
+                    }
+                    if (from_p && !from_sv.empty()) {
+                        q.from(from_sv);
+                    }
+                    if (dir_sv == "out") {
+                        q.out(lbl_sv, min_w).as(as_sv);
+                    } else if (dir_sv == "in") {
+                        q.in(lbl_sv).as(as_sv);
+                    } else {
+                        return false;
+                    }
+                }
+            }
+
+            // 5. filters (optional recursive group object)
+            size_t filters_ofs = 0;
+            if (!read_opt_obj(plan, 0, "filters"_hk, filters_ofs, present)) {
+                return false;
+            }
+            if (present) {
+                if (!decode_filter_group(plan, filters_ofs, q.root_filters_, 0, claim_objs)) {
+                    return false;
+                }
+            }
+
+            // 6. projections (optional array)
+            size_t proj_ofs = 0;
+            if (!read_opt_arr(plan, 0, "projections"_hk, proj_ofs, present)) {
+                return false;
+            }
+            if (present) {
+                const uint32_t nproj = plan.arr_size(proj_ofs);
+                if (!claim_objs(nproj)) return false;
+                for (uint32_t i = 0; i < nproj; ++i) {
+                    auto p_ofs = plan.arr_try_get_obj(proj_ofs, i);
+                    if (!p_ofs) return false;
+                    std::string_view alias_sv;
+                    bool a_p = false;
+                    std::string_view prop_sv;
+                    bool pr_p = false;
+                    if (!read_opt_str(plan, *p_ofs, "alias"_hk, alias_sv, a_p) || !a_p || alias_sv.empty() ||
+                        !read_opt_str(plan, *p_ofs, "prop"_hk, prop_sv, pr_p) || !pr_p || prop_sv.empty()) {
+                        return false;
+                    }
+                    AggOp agg = AggOp::None;
+                    int64_t agg_v = static_cast<int64_t>(AggOp::None);
+                    bool agg_p = false;
+                    if (!read_opt_i64(plan, *p_ofs, "agg"_hk, agg_v, agg_p)) {
+                        return false;
+                    }
+                    if (agg_p) {
+                        if (!is_valid_agg_i64(agg_v)) return false;
+                        agg = static_cast<AggOp>(agg_v);
+                    }
+                    bool dist_v = false;
+                    bool dist_p = false;
+                    if (!read_opt_bool(plan, *p_ofs, "distinct"_hk, dist_v, dist_p)) {
+                        return false;
+                    }
+                    q.return_(alias_sv, prop_sv, agg, dist_p ? dist_v : false);
+                }
+            }
+
+            // 7. sorts (optional array)
+            size_t sorts_ofs = 0;
+            if (!read_opt_arr(plan, 0, "sorts"_hk, sorts_ofs, present)) {
+                return false;
+            }
+            if (present) {
+                const uint32_t nsorts = plan.arr_size(sorts_ofs);
+                if (!claim_objs(nsorts)) return false;
+                for (uint32_t i = 0; i < nsorts; ++i) {
+                    auto s_ofs = plan.arr_try_get_obj(sorts_ofs, i);
+                    if (!s_ofs) return false;
+                    std::string_view alias_sv;
+                    bool a_p = false;
+                    std::string_view prop_sv;
+                    bool pr_p = false;
+                    if (!read_opt_str(plan, *s_ofs, "alias"_hk, alias_sv, a_p) || !a_p || alias_sv.empty() ||
+                        !read_opt_str(plan, *s_ofs, "prop"_hk, prop_sv, pr_p) || !pr_p || prop_sv.empty()) {
+                        return false;
+                    }
+                    bool asc = true;
+                    bool asc_p = false;
+                    if (!read_opt_bool(plan, *s_ofs, "asc"_hk, asc, asc_p)) {
+                        return false;
+                    }
+                    q.order_by(alias_sv, prop_sv, asc_p ? asc : true);
+                }
+            }
+
+            // 8. groups (optional array)
+            size_t groups_ofs = 0;
+            if (!read_opt_arr(plan, 0, "groups"_hk, groups_ofs, present)) {
+                return false;
+            }
+            if (present) {
+                const uint32_t ngroups = plan.arr_size(groups_ofs);
+                if (!claim_objs(ngroups)) return false;
+                for (uint32_t i = 0; i < ngroups; ++i) {
+                    auto g_ofs = plan.arr_try_get_obj(groups_ofs, i);
+                    if (!g_ofs) return false;
+                    std::string_view alias_sv;
+                    bool a_p = false;
+                    std::string_view prop_sv;
+                    bool pr_p = false;
+                    if (!read_opt_str(plan, *g_ofs, "alias"_hk, alias_sv, a_p) || !a_p || alias_sv.empty() ||
+                        !read_opt_str(plan, *g_ofs, "prop"_hk, prop_sv, pr_p) || !pr_p || prop_sv.empty()) {
+                        return false;
+                    }
+                    q.group_by(alias_sv, prop_sv);
+                }
+            }
+
+            // 9. distinct (optional bool)
+            bool distinct_v = false;
+            if (!read_opt_bool(plan, 0, "distinct"_hk, distinct_v, present)) {
+                return false;
+            }
+            if (present) {
+                q.distinct(distinct_v);
+            }
+
+            // 10. limit (optional i64 >= 0)
+            int64_t lim_v = 0;
+            if (!read_opt_i64(plan, 0, "limit"_hk, lim_v, present)) {
+                return false;
+            }
+            if (present) {
+                if (lim_v < 0) return false;
+                q.limit(static_cast<size_t>(lim_v));
+            }
+
+            // 11. offset (optional i64 >= 0)
+            int64_t ofs_v = 0;
+            if (!read_opt_i64(plan, 0, "offset"_hk, ofs_v, present)) {
+                return false;
+            }
+            if (present) {
+                if (ofs_v < 0) return false;
+                q.offset(static_cast<size_t>(ofs_v));
+            }
+
+            // 12. flat_rows (optional bool, default true)
+            bool flat_rows = true;
+            if (!read_opt_bool(plan, 0, "flat_rows"_hk, flat_rows, present)) {
+                return false;
+            }
+
+            if (flat_rows) {
+                q.execute_to_flat_buffer(out);
+            } else {
+                q.set_flat_rows(false);
+                auto rows = q.execute();
+                out.clear();
+                out.init_object();
+                const size_t rows_ofs = out.set_arr(0, "rows"_hk);
+                for (const auto& r : rows) {
+                    const size_t row_obj = out.arr_append_obj(rows_ofs);
+                    const size_t proj_arr = out.set_arr(row_obj, "proj"_hk);
+                    for (const auto& val : r.projected_values) {
+                        out.arr_append_str(proj_arr, val);
+                    }
+                }
+            }
+            return true;
+        } catch (...) {
+            out.clear();
+            return false;
+        }
+    }
+
 private:
     struct MatchStep { std::string alias; };
     struct OutStep { std::string label; double min_weight; std::string target_alias; std::string source_alias; };
@@ -530,9 +862,257 @@ private:
         return res;
     }
 
+    struct PropertyStartSpec {
+        std::string scope;
+        PropertyQuery query;
+        size_t limit{100000};
+    };
+
+    static constexpr int kMaxFilterDepth = 32;
+
+    static bool is_valid_agg_i64(int64_t v) noexcept {
+        return (v >= 0 && v <= 4) || v == static_cast<int64_t>(AggOp::None);
+    }
+
+    static bool read_opt_str(morphe::BufferView bv, size_t ofs, const morphe::HashedKey& hk,
+                             std::string_view& out, bool& present) noexcept {
+        const morphe::Type ty = bv.get_type_noexcept(ofs, hk);
+        if (ty == morphe::Type::Invalid) { present = false; return true; }
+        if (ty != morphe::Type::String) return false;
+        auto v = bv.try_get_str(ofs, hk);
+        if (!v) return false;
+        out = *v;
+        present = true;
+        return true;
+    }
+
+    static bool read_opt_i64(morphe::BufferView bv, size_t ofs, const morphe::HashedKey& hk,
+                             int64_t& out, bool& present) noexcept {
+        const morphe::Type ty = bv.get_type_noexcept(ofs, hk);
+        if (ty == morphe::Type::Invalid) { present = false; return true; }
+        if (ty != morphe::Type::Int64) return false;
+        auto v = bv.try_get_i64(ofs, hk);
+        if (!v) return false;
+        out = *v;
+        present = true;
+        return true;
+    }
+
+    static bool read_opt_number(morphe::BufferView bv, size_t ofs, const morphe::HashedKey& hk,
+                                double& out, bool& present) noexcept {
+        const morphe::Type ty = bv.get_type_noexcept(ofs, hk);
+        if (ty == morphe::Type::Invalid) { present = false; return true; }
+        if (ty == morphe::Type::Float64) {
+            auto v = bv.try_get_f64(ofs, hk);
+            if (!v) return false;
+            out = *v;
+            present = true;
+            return true;
+        }
+        if (ty == morphe::Type::Int64) {
+            auto v = bv.try_get_i64(ofs, hk);
+            if (!v) return false;
+            out = static_cast<double>(*v);
+            present = true;
+            return true;
+        }
+        return false;
+    }
+
+    static bool read_opt_bool(morphe::BufferView bv, size_t ofs, const morphe::HashedKey& hk,
+                              bool& out, bool& present) noexcept {
+        const morphe::Type ty = bv.get_type_noexcept(ofs, hk);
+        if (ty == morphe::Type::Invalid) { present = false; return true; }
+        if (ty != morphe::Type::Bool) return false;
+        auto v = bv.try_get_bool(ofs, hk);
+        if (!v) return false;
+        out = *v;
+        present = true;
+        return true;
+    }
+
+    static bool read_opt_obj(morphe::BufferView bv, size_t ofs, const morphe::HashedKey& hk,
+                             size_t& out, bool& present) noexcept {
+        const morphe::Type ty = bv.get_type_noexcept(ofs, hk);
+        if (ty == morphe::Type::Invalid) { present = false; return true; }
+        if (ty != morphe::Type::Object) return false;
+        auto v = bv.try_get_obj(ofs, hk);
+        if (!v) return false;
+        out = *v;
+        present = true;
+        return true;
+    }
+
+    static bool read_opt_arr(morphe::BufferView bv, size_t ofs, const morphe::HashedKey& hk,
+                             size_t& out, bool& present) noexcept {
+        const morphe::Type ty = bv.get_type_noexcept(ofs, hk);
+        if (ty == morphe::Type::Invalid) { present = false; return true; }
+        if (ty != morphe::Type::Array) return false;
+        auto v = bv.try_get_arr(ofs, hk);
+        if (!v) return false;
+        out = *v;
+        present = true;
+        return true;
+    }
+
+    template <typename ClaimFn>
+    static bool decode_filter_group(morphe::BufferView plan,
+                                    size_t group_ofs,
+                                    FilterGroup& out_group,
+                                    int depth,
+                                    ClaimFn& claim_objs) {
+        using namespace morphe::literals;
+        if (depth > kMaxFilterDepth) return false;
+
+        std::string_view grp_sv;
+        bool grp_p = false;
+        if (!read_opt_str(plan, group_ofs, "group"_hk, grp_sv, grp_p) || !grp_p) {
+            return false;
+        }
+        LogicalOp logic = LogicalOp::And;
+        if (grp_sv == "and" || grp_sv == "AND") {
+            logic = LogicalOp::And;
+        } else if (grp_sv == "or" || grp_sv == "OR") {
+            logic = LogicalOp::Or;
+        } else {
+            return false;
+        }
+
+        size_t items_ofs = 0;
+        bool items_p = false;
+        if (!read_opt_arr(plan, group_ofs, "items"_hk, items_ofs, items_p) || !items_p) {
+            return false;
+        }
+        const uint32_t count = plan.arr_size(items_ofs);
+        if (!claim_objs(count)) return false;
+
+        out_group.nodes.reserve(out_group.nodes.size() + count);
+        for (uint32_t i = 0; i < count; ++i) {
+            auto item_ofs = plan.arr_try_get_obj(items_ofs, i);
+            if (!item_ofs) return false;
+
+            const bool has_group = (plan.get_type_noexcept(*item_ofs, "group"_hk) != morphe::Type::Invalid);
+            const bool has_items = (plan.get_type_noexcept(*item_ofs, "items"_hk) != morphe::Type::Invalid);
+            if (has_group || has_items) {
+                auto sub = std::make_shared<FilterGroup>();
+                if (!decode_filter_group(plan, *item_ofs, *sub, depth + 1, claim_objs)) {
+                    return false;
+                }
+                out_group.nodes.push_back(FilterNode{std::move(sub), logic});
+            } else {
+                std::string_view alias_sv;
+                bool a_p = false;
+                std::string_view key_sv;
+                bool k_p = false;
+                int64_t op_v = 0;
+                bool op_p = false;
+                std::string_view val_sv;
+                bool v_p = false;
+                if (!read_opt_str(plan, *item_ofs, "alias"_hk, alias_sv, a_p) || !a_p || alias_sv.empty() ||
+                    !read_opt_str(plan, *item_ofs, "key"_hk, key_sv, k_p) || !k_p || key_sv.empty() ||
+                    !read_opt_i64(plan, *item_ofs, "op"_hk, op_v, op_p) || !op_p || op_v < 0 || op_v > 7 ||
+                    !read_opt_str(plan, *item_ofs, "val"_hk, val_sv, v_p) || !v_p) {
+                    return false;
+                }
+                out_group.nodes.push_back(FilterNode{
+                    make_filter(alias_sv, key_sv, static_cast<Op>(op_v), val_sv), logic});
+            }
+        }
+        return true;
+    }
+
+    static bool is_hex_digit(char c) noexcept {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    }
+
+    static bool try_parse_hex16(std::string_view sv, uint64_t& out_id) noexcept {
+        if (sv.size() != 16) return false;
+        for (char c : sv) {
+            if (!is_hex_digit(c)) return false;
+        }
+        uint64_t val = 0;
+        auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + 16, val, 16);
+        if (ec != std::errc{} || ptr != sv.data() + 16) return false;
+        out_id = val;
+        return true;
+    }
+
+    static bool try_parse_braced_or_hex16(std::string_view sv, uint64_t& out_id) noexcept {
+        if (sv.size() == 16) return try_parse_hex16(sv, out_id);
+        if (sv.size() == 18 && sv.front() == '{' && sv.back() == '}') {
+            return try_parse_hex16(sv.substr(1, 16), out_id);
+        }
+        return false;
+    }
+
+    static bool try_parse_dec_u64(std::string_view sv, uint64_t& out_id) noexcept {
+        if (sv.empty()) return false;
+        for (char c : sv) {
+            if (c < '0' || c > '9') return false;
+        }
+        uint64_t val = 0;
+        auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val, 10);
+        if (ec != std::errc{} || ptr != sv.data() + sv.size()) return false;
+        out_id = val;
+        return true;
+    }
+
+    static bool try_parse_entity_id(std::string_view sv, uint64_t& out_id) noexcept {
+        if (try_parse_braced_or_hex16(sv, out_id)) return true;
+        return try_parse_dec_u64(sv, out_id);
+    }
+
+    static bool try_extract_index_id(std::string_view key, const morphe::Buffer& val_buf,
+                                     uint64_t& out_id) noexcept {
+        if (val_buf.size() > 0 && val_buf.data() != nullptr) {
+            const std::string_view val_sv(reinterpret_cast<const char*>(val_buf.data()), val_buf.size());
+            if (try_parse_entity_id(val_sv, out_id)) {
+                return true;
+            }
+        }
+        const size_t colon = key.rfind(':');
+        if (colon != std::string_view::npos && colon + 1 < key.size()) {
+            const std::string_view tail = key.substr(colon + 1);
+            if (try_parse_braced_or_hex16(tail, out_id)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     std::vector<uint64_t> resolve_frontier() const {
         if (!starting_nodes_.empty()) {
             auto out = starting_nodes_;
+            std::sort(out.begin(), out.end());
+            out.erase(std::unique(out.begin(), out.end()), out.end());
+            return out;
+        }
+        if (start_index_prefix_.has_value() && !start_index_prefix_->empty()) {
+            auto kvs = engine_->scan_kv_prefix(
+                *start_index_prefix_, "", engine_->get_settings().prefix_scan_limit, principal_id_);
+            std::vector<uint64_t> out;
+            out.reserve(kvs.size());
+            for (const auto& [k, v] : kvs) {
+                uint64_t id = 0;
+                if (try_extract_index_id(k, v, id)) {
+                    out.push_back(id);
+                }
+            }
+            std::sort(out.begin(), out.end());
+            out.erase(std::unique(out.begin(), out.end()), out.end());
+            return out;
+        }
+        if (start_prop_query_.has_value()) {
+            auto entities = engine_->property_index().query(
+                start_prop_query_->scope, start_prop_query_->query, start_prop_query_->limit);
+            std::vector<uint64_t> out;
+            out.reserve(entities.size());
+            for (const auto& ent : entities) {
+                uint64_t id = 0;
+                if (try_parse_entity_id(ent, id)) {
+                    out.push_back(id);
+                }
+            }
             std::sort(out.begin(), out.end());
             out.erase(std::unique(out.begin(), out.end()), out.end());
             return out;
@@ -626,6 +1206,8 @@ private:
     Engine* engine_{nullptr};
     uint32_t principal_id_{INTERNAL_UID};
     std::vector<uint64_t> starting_nodes_;
+    std::optional<std::string> start_index_prefix_;
+    std::optional<PropertyStartSpec> start_prop_query_;
     std::string root_alias_{"__root"};
     bool flat_rows_{false};
     std::optional<MatchStep> initial_match_;

@@ -22,8 +22,10 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -478,6 +480,110 @@ public:
         const std::string& prefix, const std::string& start_key = "",
         size_t limit = 1000, uint32_t principal_id = INTERNAL_UID) {
         return store_->scan_prefix_kv(prefix, start_key, limit, principal_id);
+    }
+
+    int64_t atomic_incr(std::string_view key, int64_t delta, uint32_t principal_id = INTERNAL_UID) {
+        using namespace morphe::literals;
+        if (!store_) {
+            throw std::runtime_error("Engine::atomic_incr: store is unavailable");
+        }
+        if (principal_id != INTERNAL_UID && principal_id != ADMIN_UID) {
+            const auto perm = store_->credentials().check_permission(principal_id, key);
+            if (!(perm & morphekv::Permission::WRITE) && !(perm & morphekv::Permission::ADMIN)) {
+                throw std::runtime_error("Unauthorized: Access Denied for key " + std::string(key));
+            }
+        }
+
+        const uint64_t hash = XXH3_64bits(key.empty() ? "" : key.data(), key.size());
+        const size_t stripe = static_cast<size_t>(hash) & (atomic_incr_locks_.size() - 1);
+        std::lock_guard<std::mutex> lock(atomic_incr_locks_[stripe]);
+
+        int64_t cur = 0;
+        if (auto blob = store_->get_blob(key, INTERNAL_UID)) {
+            const auto v = blob->view();
+            if (v.size() >= morphe::config::node_size) {
+                const morphe::BufferView bv(v.data(), v.size());
+                if (auto iv = bv.try_get_i64(0, "v"_hk)) {
+                    cur = *iv;
+                }
+            } else if (v.size() == sizeof(int64_t)) {
+                uint64_t raw = 0;
+                for (size_t i = 0; i < sizeof(uint64_t); ++i) {
+                    raw |= static_cast<uint64_t>(v[i]) << (i * 8);
+                }
+                cur = static_cast<int64_t>(raw);
+            }
+        }
+
+        if ((delta > 0 && cur > std::numeric_limits<int64_t>::max() - delta) ||
+            (delta < 0 && cur < std::numeric_limits<int64_t>::min() - delta)) {
+            throw std::overflow_error("Engine::atomic_incr: signed int64 overflow");
+        }
+        const int64_t next = cur + delta;
+
+        thread_local morphe::Buffer tl_buf;
+        tl_buf.clear();
+        tl_buf.init_object();
+        tl_buf.set_i64(0, "v"_hk, next);
+        std::string payload(reinterpret_cast<const char*>(tl_buf.data()), tl_buf.size());
+        const bool want_cdc = cdc_enabled_.load(std::memory_order_relaxed) && cdc_bus_ != nullptr;
+        std::string cdc_copy;
+        if (want_cdc) [[unlikely]] {
+            cdc_copy = payload;
+        }
+        store_->put(std::string(key), std::move(payload), principal_id);
+        if (want_cdc) [[unlikely]] {
+            emit_kv_cdc(GraphCdcOp::KV_PUT, key, cdc_copy);
+        }
+        return next;
+    }
+
+    [[nodiscard]] std::optional<std::string> get_raw_key(
+        std::string_view key, uint32_t principal_id = INTERNAL_UID) const {
+        if (!store_) return std::nullopt;
+        auto blob = store_->get_blob(key, principal_id);
+        if (!blob) return std::nullopt;
+        const auto v = blob->view();
+        if (v.empty()) return std::nullopt;
+        return std::string(reinterpret_cast<const char*>(v.data()), v.size());
+    }
+
+    [[nodiscard]] std::optional<std::string> get_node_payload_raw(
+        uint64_t id, uint32_t principal_id = INTERNAL_UID) const {
+        return get_raw_key(KeyBuilder::node_key(id), principal_id);
+    }
+
+    [[nodiscard]] std::vector<std::pair<uint64_t, float>> get_out_neighbors_weighted(
+        uint64_t src, std::string_view label, double min_weight = -999999.0) const {
+        uint16_t lid = 0;
+        if (!label.empty()) {
+            lid = label_registry_.lookup(label);
+            if (lid == 0) return {};
+        }
+        const float min_w = static_cast<float>(min_weight);
+        std::vector<std::pair<uint64_t, float>> out;
+        adjacency_store_.for_each_outgoing_edge(src, [&](const PackedEdge& pe) {
+            if (pe.is_active() && (lid == 0 || pe.label_id == lid) && pe.weight >= min_w) {
+                out.emplace_back(pe.target_id, pe.weight);
+            }
+        });
+        return out;
+    }
+
+    [[nodiscard]] std::vector<std::pair<uint64_t, float>> get_in_neighbors_weighted(
+        uint64_t dst, std::string_view label) const {
+        uint16_t lid = 0;
+        if (!label.empty()) {
+            lid = label_registry_.lookup(label);
+            if (lid == 0) return {};
+        }
+        std::vector<std::pair<uint64_t, float>> out;
+        adjacency_store_.for_each_incoming_edge(dst, [&](const PackedEdge& pe) {
+            if (pe.is_active() && (lid == 0 || pe.label_id == lid)) {
+                out.emplace_back(pe.target_id, pe.weight);
+            }
+        });
+        return out;
     }
 
     void put_node(uint64_t id, std::string payload) {
@@ -1324,6 +1430,7 @@ private:
     std::shared_mutex edge_global_mu_;
     std::array<std::mutex, 256> edge_op_locks_;
     std::array<std::mutex, 64> node_rmw_locks_;
+    std::array<std::mutex, 64> atomic_incr_locks_;
 
     std::unique_ptr<morphekv::Engine> store_;
     Settings settings_;

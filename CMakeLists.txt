@@ -165,6 +165,15 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND MORPHEKVG_BUILD_TESTS)
     endif()
     add_test(NAME test_morphekvg_rpc COMMAND test_morphekvg_rpc)
 
+    add_executable(test_morphekvg_engine_query_ext
+        tests/test_engine_query_ext.cpp
+    )
+    target_link_libraries(test_morphekvg_engine_query_ext PRIVATE morphekvg::engine gtest_main)
+    if(NOT MSVC)
+        target_compile_options(test_morphekvg_engine_query_ext PRIVATE -O3 -march=native -Wall -Wextra)
+    endif()
+    add_test(NAME test_morphekvg_engine_query_ext COMMAND test_morphekvg_engine_query_ext)
+
     if(TARGET morphe_cdc_relay)
         find_package(Python3 COMPONENTS Interpreter QUIET)
         if(Python3_Interpreter_FOUND)
