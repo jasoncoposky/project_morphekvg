@@ -800,6 +800,9 @@ public:
                 auto res = store_->cas_put(std::string(it.key), std::string(it.value),
                                            it.expected_hash, principal_id, it.ttl_ms);
                 if (!res.ok) return false;
+                if (const auto nid = parse_node_key_id(it.key)) {
+                    invalidate_node_cache(*nid);
+                }
             }
         }
 
@@ -1360,7 +1363,6 @@ private:
         edge_wal_ = std::make_unique<BinaryEdgeWAL>(path);
     }
 
-#ifdef MORPHEKVG_HAS_DENDRON_ACTIVE
     static std::optional<uint64_t> parse_node_key_id(std::string_view key) noexcept {
         if (key.size() > 4 && key.starts_with("n:{") && key.back() == '}') {
             uint64_t nid = 0;
@@ -1371,6 +1373,7 @@ private:
         return std::nullopt;
     }
 
+#ifdef MORPHEKVG_HAS_DENDRON_ACTIVE
     static size_t key_rmw_stripe(std::string_view key, std::optional<uint64_t> node_id, size_t num_stripes) noexcept {
         if (node_id.has_value()) return static_cast<size_t>(*node_id & (num_stripes - 1));
         return std::hash<std::string_view>{}(key) & (num_stripes - 1);
