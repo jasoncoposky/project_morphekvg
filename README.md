@@ -19,7 +19,8 @@ All **4 waves** (14 Z3-verified Telos modules, ~1,978 LOC of formal Telos IR + C
 
 ## Verification & Head-to-Head Parity vs Legacy C++ (`l3kvg`)
 
-- **Formal Verification**: `telos ws verify --dir telos` — **14/14 modules passed, 281/281 VCs, 10 loops proved, 48 slice bounds proved, 32 tests audited, 0 diagnostics**.
+- **Formal Verification**: `telos ws verify --dir telos` — **297/297 VCs passed, 0 failed**.
+- **Assurance scope**: all 97 Telos functions are memory/bounds-safe; 15 carry `strong` functional contracts, 20 `partial`, 62 safety-only. Trusted, not proven: ~11.6k LOC of C++ (engine, RPC server, `RemoteClient`). The `RemoteClient` fork-safety and `MutationBatch` protocols do not yet have their own TLA+ model. See [ASSURANCE.md](https://github.com/jasoncoposky/project_dendron/blob/main/docs/ASSURANCE.md).
 - **Tests**: `ctest` — **4/4 suites passed in 1.40s** (`test_morphekvg_wave1` through `test_morphekvg_wave4`).
 - **Parity Benchmarks** (`Release`, `-O3 -march=native`):
 
